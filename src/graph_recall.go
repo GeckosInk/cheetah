@@ -875,8 +875,8 @@ func (db *Database) graphRecallLinks(nodeID string, opts *graphRecallOptions) ([
 			return ok
 		}
 	}
-	links := make([]graphRecallLink, 0, opts.BranchLimit)
-	seen := make(map[string]struct{}, opts.BranchLimit)
+	links := make([]graphRecallLink, 0, min(opts.BranchLimit, graphAdjacencyInitialCap))
+	seen := make(map[string]struct{}, min(opts.BranchLimit, graphAdjacencyInitialCap))
 	collect := func(direction string, edgeType string) error {
 		var prefix []byte
 		if direction == "out" {

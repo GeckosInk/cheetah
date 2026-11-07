@@ -65,8 +65,8 @@ type Database struct {
 	jumpReserveMu    sync.Mutex
 	jumpDataFile     *os.File // handle persistente, aperto una volta sola
 	jumpIndexFile    *os.File
-	jumpDataEnd      int64 // coda del file append-only, tenuta in memoria
-	jumpNodes        *jumpCache
+	jumpDataEnd      int64                     // coda del file append-only, tenuta in memoria
+	jumpNodes        atomic.Pointer[jumpCache] // letto senza jumpMu da loadJump
 	jumpStoreReady   bool
 	jumpLegacyFiles  bool // la cartella conteneva jump nel vecchio formato a file singolo
 	forkScheduler    *ForkScheduler
@@ -141,10 +141,22 @@ func (c *pairTableCache) OnPairTableClose(table *PairTable) {
 	c.mu.Unlock()
 }
 
+// pairTableTouchInterval è la granularità dell'ordine LRU dei nodi aperti.
+// Il nodo radice e i nodi caldi vengono toccati a ogni operazione, e spostarli
+// in coda ogni volta prendeva il lock globale della cache a ogni lookup; per
+// decidere quale handle chiudere quando si supera il budget di descrittori
+// basta sapere chi è stato usato negli ultimi 50 ms.
+const pairTableTouchInterval = int64(50 * time.Millisecond)
+
 func (c *pairTableCache) Touch(table *PairTable) {
 	if c == nil || table == nil {
 		return
 	}
+	now := coarseNowNanos()
+	if last := table.lruTouched.Load(); last != 0 && now-last < pairTableTouchInterval {
+		return
+	}
+	table.lruTouched.Store(now)
 	c.mu.Lock()
 	if elem, ok := c.entries[table.id]; ok {
 		c.lru.MoveToBack(elem)
@@ -761,7 +773,7 @@ func (db *Database) insertPairAt(tableID uint32, key []byte, offset int, absKey 
 	if err != nil {
 		return err
 	}
-	label := fmt.Sprintf("insert table=%d offset=%d", tableID, offset)
+	label := pairWalkLabel{op: "insert", table: tableID, offset: offset}
 	for retries := 0; retries < maxJumpReloadAttempts; retries++ {
 		branch, err := db.selectPairBranch(table, key, offset, label)
 		if err != nil {
@@ -913,7 +925,7 @@ func (db *Database) insertSuffixWithContinuation(tableID uint32, suffix []byte, 
 		}
 		// Stessa scelta di ramo del lookup: se un ramo corto esiste già, la
 		// coda va infilata sotto quello e non su un ramo allineato accanto.
-		branch, err := db.selectPairBranch(table, suffix, offset, fmt.Sprintf("insert suffix table=%d offset=%d", current, offset))
+		branch, err := db.selectPairBranch(table, suffix, offset, pairWalkLabel{op: "insert suffix", table: current, offset: offset})
 		if err != nil {
 			return err
 		}
@@ -967,7 +979,7 @@ func (db *Database) lookupPairAt(tableID uint32, key []byte, offset int) (uint64
 	if err != nil {
 		return 0, err
 	}
-	branch, err := db.selectPairBranch(table, key, offset, fmt.Sprintf("lookup table=%d offset=%d", tableID, offset))
+	branch, err := db.selectPairBranch(table, key, offset, pairWalkLabel{op: "lookup", table: tableID, offset: offset})
 	if err != nil {
 		return 0, err
 	}
@@ -1012,7 +1024,7 @@ func entryIsPopulated(entry []byte) bool {
 
 // readBranchEntry legge un ramo risolvendo l'eventuale jump, con i tentativi
 // di ricarica previsti quando il jump store è in scrittura.
-func (db *Database) readBranchEntry(table *PairTable, index uint32, label string) ([]byte, *JumpNode, error) {
+func (db *Database) readBranchEntry(table *PairTable, index uint32, label pairWalkLabel) ([]byte, *JumpNode, error) {
 	for retries := 0; retries < maxJumpReloadAttempts; retries++ {
 		entry, err := table.ReadEntry(index)
 		if err != nil {
@@ -1034,6 +1046,24 @@ func (db *Database) readBranchEntry(table *PairTable, index uint32, label string
 		return entry, node, nil
 	}
 	return nil, nil, fmt.Errorf("jump reload limit exceeded (%s)", label)
+}
+
+// pairWalkLabel descrive un cammino nel trie per i messaggi d'errore. È un
+// valore formattato solo quando serve: prima ogni lookup, insert e delete
+// pagava un fmt.Sprintf per un'etichetta che compare unicamente nell'errore
+// raro "jump reload limit exceeded".
+type pairWalkLabel struct {
+	op     string
+	table  uint32
+	offset int
+	prefix []byte
+}
+
+func (l pairWalkLabel) String() string {
+	if l.prefix != nil {
+		return fmt.Sprintf("%s %x", l.op, l.prefix)
+	}
+	return fmt.Sprintf("%s table=%d offset=%d", l.op, l.table, l.offset)
 }
 
 // pairBranch è il ramo di un nodo che prosegue una chiave: il chunk che lo
@@ -1067,7 +1097,7 @@ func (b pairBranch) populated() bool {
 // correzione può però contenerlo, e lì vince il ramo allineato: le chiavi
 // nascoste dietro quello corto restano visibili solo a PAIR_SCAN finché non si
 // ricostruisce il database.
-func (db *Database) selectPairBranch(table *PairTable, key []byte, offset int, label string) (pairBranch, error) {
+func (db *Database) selectPairBranch(table *PairTable, key []byte, offset int, label pairWalkLabel) (pairBranch, error) {
 	chunk, index, _, err := db.nextChunk(key, offset)
 	if err != nil {
 		return pairBranch{}, err
@@ -1121,7 +1151,7 @@ func (db *Database) resolveScanPrefix(prefix []byte, acc *pairScanAccumulator) (
 		if err != nil {
 			return 0, path, nil, err
 		}
-		branch, err := db.selectPairBranch(table, pref, offset, fmt.Sprintf("resolve scan prefix %x", prefix))
+		branch, err := db.selectPairBranch(table, pref, offset, pairWalkLabel{op: "resolve scan prefix", prefix: prefix})
 		if err != nil {
 			return 0, path, nil, err
 		}
@@ -1196,7 +1226,7 @@ func (db *Database) resolveSummaryPrefix(prefix []byte, acc *pairSummaryAccumula
 		if err != nil {
 			return 0, path, nil, err
 		}
-		branch, err := db.selectPairBranch(table, pref, offset, fmt.Sprintf("resolve summary prefix %x", prefix))
+		branch, err := db.selectPairBranch(table, pref, offset, pairWalkLabel{op: "resolve summary prefix", prefix: prefix})
 		if err != nil {
 			return 0, path, nil, err
 		}
@@ -1277,7 +1307,7 @@ func (db *Database) deletePairAt(tableID uint32, key []byte, offset int) (bool, 
 	if err != nil {
 		return false, false, err
 	}
-	label := fmt.Sprintf("delete table=%d offset=%d", tableID, offset)
+	label := pairWalkLabel{op: "delete", table: tableID, offset: offset}
 	for retries := 0; retries < maxJumpReloadAttempts; retries++ {
 		branch, err := db.selectPairBranch(table, key, offset, label)
 		if err != nil {
@@ -2295,14 +2325,17 @@ type pairBranchChunk struct {
 	chunk []byte
 }
 
+// summaryQueuePerWorker bounds the summary task queue per worker; see
+// parallelSummarizePairEntries.
+const summaryQueuePerWorker = 64
+
 func (db *Database) parallelSummarizePairEntries(tableID uint32, prefix []byte, partial []byte, workers int, acc *pairSummaryAccumulator) error {
-	// Stessa politica di dimensionamento della coda usata dallo scan: un nodo
-	// molto denso genera più task del buffer minimo.
-	queueSize := workers * 4
-	if db.branchCodec.branchCount > queueSize {
-		queueSize = db.branchCodec.branchCount
-	}
-	queueSize *= 2
+	// La coda è limitata dal numero di worker, non dal fan-out del nodo:
+	// quando è satura walkPairSummary elabora il task in linea, quindi un
+	// buffer piccolo non può bloccare il walk. Dimensionarla su branchCount
+	// costava 65.792×2 slot (~7 MB) a *ogni* PAIR_SUMMARY a stride 2, anche
+	// per un prefisso di venti chiavi.
+	queueSize := workers * summaryQueuePerWorker
 	if queueSize < 16 {
 		queueSize = 16
 	}

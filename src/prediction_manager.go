@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +14,15 @@ type PredictionManager struct {
 	basePath string
 	mu       sync.Mutex
 	tables   map[string]*PredictionTable
+
+	// onDisk elenca, per nome, le tabelle presenti nella directory del
+	// database. Si costruisce una volta sola (la prima volta che serve) e poi
+	// lo aggiorna Get quando crea una tabella: nessun altro percorso scrive
+	// file prediction_*. Prima ogni Get — cioè ogni comando PREDICT_* —
+	// rileggeva l'intera directory del database, che contiene anche tutti i
+	// values_*.table, e ogni GRAPH_RECALL faceva due stat per scoprire che
+	// la tabella opzionale graph_recall_decay non c'era.
+	onDisk map[string]struct{}
 }
 
 func newPredictionManager(basePath string) *PredictionManager {
@@ -25,8 +33,20 @@ func newPredictionManager(basePath string) *PredictionManager {
 }
 
 func (pm *PredictionManager) tablePaths(name string) (string, string) {
-	return filepath.Join(pm.basePath, fmt.Sprintf("prediction_%s.table", name)),
-		filepath.Join(pm.basePath, fmt.Sprintf("prediction_%s.json", name))
+	return filepath.Join(pm.basePath, "prediction_"+name+".table"),
+		filepath.Join(pm.basePath, "prediction_"+name+".json")
+}
+
+func predictionTableNameIsClean(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (pm *PredictionManager) sanitizeTableName(raw string) string {
@@ -34,7 +54,9 @@ func (pm *PredictionManager) sanitizeTableName(raw string) string {
 	if name == "" {
 		name = "default"
 	}
-	name = tableNameSanitizer.ReplaceAllString(name, "_")
+	if !predictionTableNameIsClean(name) {
+		name = tableNameSanitizer.ReplaceAllString(name, "_")
+	}
 	if name == "" {
 		name = "default"
 	}
@@ -47,10 +69,7 @@ func (pm *PredictionManager) sanitizeTableName(raw string) string {
 func (pm *PredictionManager) Get(table string) (*PredictionTable, error) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	pm.ensureTablesLocked()
-	if pm.tables == nil {
-		pm.tables = make(map[string]*PredictionTable)
-	}
+	pm.ensureTablesMapLocked()
 	name := pm.sanitizeTableName(table)
 	if existing, ok := pm.tables[name]; ok {
 		return existing, nil
@@ -61,6 +80,9 @@ func (pm *PredictionManager) Get(table string) (*PredictionTable, error) {
 		return nil, err
 	}
 	pm.tables[name] = pt
+	if pm.onDisk != nil {
+		pm.onDisk[name] = struct{}{}
+	}
 	return pt, nil
 }
 
@@ -75,18 +97,13 @@ func (pm *PredictionManager) GetExisting(table string) (*PredictionTable, bool, 
 	if existing, ok := pm.tables[name]; ok {
 		return existing, true, nil
 	}
-	path, legacy := pm.tablePaths(name)
-	if _, err := os.Stat(path); err != nil {
-		if !os.IsNotExist(err) {
-			return nil, false, err
-		}
-		if _, legacyErr := os.Stat(legacy); legacyErr != nil {
-			if os.IsNotExist(legacyErr) {
-				return nil, false, nil
-			}
-			return nil, false, legacyErr
-		}
+	if err := pm.ensureOnDiskLocked(); err != nil {
+		return nil, false, err
 	}
+	if _, ok := pm.onDisk[name]; !ok {
+		return nil, false, nil
+	}
+	path, legacy := pm.tablePaths(name)
 	pt, err := newPredictionTable(path, legacy, name)
 	if err != nil {
 		return nil, false, err
@@ -110,6 +127,7 @@ func (pm *PredictionManager) Close() {
 		}
 	}
 	pm.tables = nil
+	pm.onDisk = nil
 }
 
 func (pm *PredictionManager) ListTables() map[string]*PredictionTable {
@@ -123,14 +141,21 @@ func (pm *PredictionManager) ListTables() map[string]*PredictionTable {
 	return result
 }
 
-func (pm *PredictionManager) ensureTablesLocked() {
-	if pm.tables == nil {
-		pm.tables = make(map[string]*PredictionTable)
+// ensureOnDiskLocked costruisce l'elenco dei nomi presenti su disco, una volta.
+// Una directory illeggibile viene riprovata alla chiamata successiva.
+func (pm *PredictionManager) ensureOnDiskLocked() error {
+	if pm.onDisk != nil {
+		return nil
 	}
 	entries, err := os.ReadDir(pm.basePath)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			pm.onDisk = make(map[string]struct{})
+			return nil
+		}
+		return err
 	}
+	onDisk := make(map[string]struct{})
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -139,7 +164,7 @@ func (pm *PredictionManager) ensureTablesLocked() {
 		if !strings.HasPrefix(name, "prediction_") {
 			continue
 		}
-		var base, ext string
+		var ext string
 		switch {
 		case strings.HasSuffix(name, ".table"):
 			ext = ".table"
@@ -148,10 +173,27 @@ func (pm *PredictionManager) ensureTablesLocked() {
 		default:
 			continue
 		}
-		base = strings.TrimSuffix(strings.TrimPrefix(name, "prediction_"), ext)
+		base := strings.TrimSuffix(strings.TrimPrefix(name, "prediction_"), ext)
 		if base == "" {
 			continue
 		}
+		onDisk[base] = struct{}{}
+	}
+	for name := range pm.tables {
+		onDisk[name] = struct{}{}
+	}
+	pm.onDisk = onDisk
+	return nil
+}
+
+// ensureTablesLocked apre ogni tabella presente su disco e non ancora in
+// memoria. Serve solo a chi elenca: Get e GetExisting aprono per nome.
+func (pm *PredictionManager) ensureTablesLocked() {
+	pm.ensureTablesMapLocked()
+	if err := pm.ensureOnDiskLocked(); err != nil {
+		return
+	}
+	for base := range pm.onDisk {
 		if _, ok := pm.tables[base]; ok {
 			continue
 		}

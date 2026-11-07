@@ -141,7 +141,7 @@ func TestReclaimHandlesSkipsBusyFiles(t *testing.T) {
 	free := open("free.table")
 
 	// busy è pinnato da un'operazione in corso.
-	_, release, err := busy.acquireHandle()
+	_, lease, err := busy.acquireHandle()
 	if err != nil {
 		t.Fatalf("acquireHandle: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestReclaimHandlesSkipsBusyFiles(t *testing.T) {
 		t.Fatal("reclaimHandles bloccato su un file occupato")
 	}
 	wg.Wait()
-	release()
+	lease.release()
 
 	if !hasOpenHandle(keep) {
 		t.Fatal("keep è stato sfrattato nonostante fosse escluso")

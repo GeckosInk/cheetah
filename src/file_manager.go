@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -532,7 +533,14 @@ func (fm *FileManager) reclaimHandles(keep *ManagedFile, target int) int {
 // limite. Senza questo recupero l'errore risaliva fino al client come
 // pair_set_failed, perdendo la scrittura.
 func openFileWithReclaim(fm *FileManager, path string, keep *ManagedFile) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+	return openFileWithReclaimFlags(fm, path, os.O_RDWR|os.O_CREATE, keep)
+}
+
+// openFileWithReclaimFlags è openFileWithReclaim con i flag espliciti: la
+// creazione esclusiva (O_EXCL) passa di qui per avere lo stesso recupero da
+// EMFILE dell'apertura ordinaria.
+func openFileWithReclaimFlags(fm *FileManager, path string, flag int, keep *ManagedFile) (*os.File, error) {
+	file, err := os.OpenFile(path, flag, 0644)
 	if err == nil || fm == nil || !isFileDescriptorExhaustion(err) {
 		return file, err
 	}
@@ -540,7 +548,7 @@ func openFileWithReclaim(fm *FileManager, path string, keep *ManagedFile) (*os.F
 		if fm.reclaimHandles(keep, fm.reclaimBatchSize()) == 0 {
 			break
 		}
-		file, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+		file, err = os.OpenFile(path, flag, 0644)
 		if err == nil || !isFileDescriptorExhaustion(err) {
 			return file, err
 		}
@@ -700,6 +708,11 @@ type ManagedFile struct {
 	lastUsed atomic.Int64
 
 	cacheEnabled atomic.Bool
+
+	// created è vero quando questo NewManagedFile ha creato il file: il
+	// contenuto è noto (vuoto, o zeri fino a PreallocateSize) e chi lo apre
+	// può saltare la lettura dell'intestazione.
+	created bool
 }
 
 func NewManagedFile(manager *FileManager, path string, opts ManagedFileOptions) (*ManagedFile, error) {
@@ -739,16 +752,25 @@ func NewManagedFile(manager *FileManager, path string, opts ManagedFileOptions) 
 	return mf, nil
 }
 
+// ensureFileExists crea il file se manca, con una sola open(O_CREATE|O_EXCL):
+// EEXIST vuol dire "esiste già" e il file resta chiuso fino al primo IO, come
+// prima. Un file appena creato invece tiene il suo descrittore: la vecchia
+// sequenza stat → mkdir → open → close → open (alla prima lettura) costava a
+// ogni nuovo nodo del trie due aperture, e la riapertura immediata di un file
+// appena chiuso era su APFS la syscall più lenta dell'intero inserimento
+// (~80% di un PAIR_SET su una chiave nuova).
 func (mf *ManagedFile) ensureFileExists(preallocate int64) error {
-	if _, err := os.Stat(mf.path); err == nil {
+	const flag = os.O_RDWR | os.O_CREATE | os.O_EXCL
+	file, err := openFileWithReclaimFlags(mf.manager, mf.path, flag, mf)
+	if errors.Is(err, fs.ErrNotExist) {
+		if mkErr := os.MkdirAll(filepath.Dir(mf.path), 0755); mkErr != nil {
+			return mkErr
+		}
+		file, err = openFileWithReclaimFlags(mf.manager, mf.path, flag, mf)
+	}
+	if errors.Is(err, fs.ErrExist) {
 		return nil
-	} else if !os.IsNotExist(err) {
-		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(mf.path), 0755); err != nil {
-		return err
-	}
-	file, err := mf.openWithReclaim()
 	if err != nil {
 		return err
 	}
@@ -758,7 +780,20 @@ func (mf *ManagedFile) ensureFileExists(preallocate int64) error {
 			return err
 		}
 	}
-	return file.Close()
+	mf.handleMu.Lock()
+	mf.file = file
+	mf.created = true
+	mf.touch()
+	mf.handleMu.Unlock()
+	if mf.manager != nil {
+		mf.manager.handleOpened()
+	}
+	return nil
+}
+
+// Created dice se il file è stato creato da questa istanza (vedi created).
+func (mf *ManagedFile) Created() bool {
+	return mf != nil && mf.created
 }
 
 // openWithReclaim apre il file di questo ManagedFile tollerando l'esaurimento
@@ -768,7 +803,34 @@ func (mf *ManagedFile) openWithReclaim() (*os.File, error) {
 }
 
 func (mf *ManagedFile) touch() {
-	mf.lastUsed.Store(time.Now().UnixNano())
+	mf.lastUsed.Store(coarseNowNanos())
+}
+
+// coarseNowNanos è un orologio a bassa risoluzione (coarseClockResolution)
+// per i timestamp di sola contabilità: ultimo uso di un handle o di un nodo,
+// LRU dei settori, medie mobili dell'IO. Tutti i loro consumatori ragionano
+// in secondi o in finestre, mentre time.Now su ogni IO pesava quasi un quinto
+// della CPU di un GRAPH_RECALL (walltime + nanotime a ogni lettura).
+func coarseNowNanos() int64 {
+	coarseClockOnce.Do(startCoarseClock)
+	return coarseClockNanos.Load()
+}
+
+const coarseClockResolution = 10 * time.Millisecond
+
+var (
+	coarseClockNanos atomic.Int64
+	coarseClockOnce  sync.Once
+)
+
+func startCoarseClock() {
+	coarseClockNanos.Store(time.Now().UnixNano())
+	go func() {
+		ticker := time.NewTicker(coarseClockResolution)
+		for now := range ticker.C {
+			coarseClockNanos.Store(now.UnixNano())
+		}
+	}()
 }
 
 // acquireHandle restituisce il descrittore aperto insieme alla funzione di
@@ -776,16 +838,31 @@ func (mf *ManagedFile) touch() {
 // chiama release: nessuna chiusura concorrente — idle close, cap sui
 // descrittori, FILE_CHECKPOINT close_handles — può quindi azzerare mf.file
 // mentre l'operazione è in corso, e la lettura del campo non è più una race.
-func (mf *ManagedFile) acquireHandle() (*os.File, func(), error) {
+// handleLease è il pin restituito da acquireHandle. È un valore, non una
+// closure: la closure di prima costava un'allocazione a ogni ReadAt/WriteAt,
+// cioè a ogni IO del motore (la prima voce del profilo di allocazione di un
+// GRAPH_RECALL).
+type handleLease struct {
+	mf        *ManagedFile
+	exclusive bool
+}
+
+func (l handleLease) release() {
+	l.mf.refCount.Add(-1)
+	if l.exclusive {
+		l.mf.handleMu.Unlock()
+		return
+	}
+	l.mf.handleMu.RUnlock()
+}
+
+func (mf *ManagedFile) acquireHandle() (*os.File, handleLease, error) {
 	mf.handleMu.RLock()
 	if mf.file != nil {
 		file := mf.file
 		mf.refCount.Add(1)
 		mf.touch()
-		return file, func() {
-			mf.refCount.Add(-1)
-			mf.handleMu.RUnlock()
-		}, nil
+		return file, handleLease{mf: mf}, nil
 	}
 	mf.handleMu.RUnlock()
 
@@ -794,7 +871,7 @@ func (mf *ManagedFile) acquireHandle() (*os.File, func(), error) {
 		file, err := mf.openWithReclaim()
 		if err != nil {
 			mf.handleMu.Unlock()
-			return nil, nil, err
+			return nil, handleLease{}, err
 		}
 		mf.file = file
 		if mf.manager != nil {
@@ -804,10 +881,7 @@ func (mf *ManagedFile) acquireHandle() (*os.File, func(), error) {
 	file := mf.file
 	mf.refCount.Add(1)
 	mf.touch()
-	return file, func() {
-		mf.refCount.Add(-1)
-		mf.handleMu.Unlock()
-	}, nil
+	return file, handleLease{mf: mf, exclusive: true}, nil
 }
 
 // syncHandle esegue fsync sotto handleMu, così l'fsync non può cadere su un
@@ -937,11 +1011,11 @@ func (mf *ManagedFile) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	file, release, err := mf.acquireHandle()
+	file, lease, err := mf.acquireHandle()
 	if err != nil {
 		return 0, err
 	}
-	defer release()
+	defer lease.release()
 
 	if !mf.cacheEnabled.Load() {
 		return file.ReadAt(p, off)
@@ -981,11 +1055,11 @@ func (mf *ManagedFile) WriteAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	file, release, err := mf.acquireHandle()
+	file, lease, err := mf.acquireHandle()
 	if err != nil {
 		return 0, err
 	}
-	defer release()
+	defer lease.release()
 
 	if !mf.cacheEnabled.Load() {
 		n, err := file.WriteAt(p, off)
@@ -1033,21 +1107,20 @@ func (mf *ManagedFile) ensureSector(file *os.File, idx int64) (*sectorEntry, err
 
 func (mf *ManagedFile) getSector(file *os.File, idx int64) (*sectorEntry, error) {
 	key := uint64(idx)
-	now := time.Now()
 	mf.cacheMu.RLock()
 	if entry, ok := mf.sectors[key]; ok {
-		ts := now.UnixNano()
+		ts := coarseNowNanos()
 		atomic.StoreInt64(&entry.lastAccess, ts)
 		atomic.AddUint64(&entry.readHits, 1)
 		mf.cacheMu.RUnlock()
-		mf.recordRead(now)
+		mf.recordRead(time.Unix(0, ts))
 		return entry, nil
 	}
 	mf.cacheMu.RUnlock()
 
 	mf.cacheMu.Lock()
 	if entry, ok := mf.sectors[key]; ok {
-		ts := time.Now().UnixNano()
+		ts := coarseNowNanos()
 		atomic.StoreInt64(&entry.lastAccess, ts)
 		atomic.AddUint64(&entry.readHits, 1)
 		mf.cacheMu.Unlock()
@@ -1178,12 +1251,12 @@ func (mf *ManagedFile) flushSectorInternal(key uint64, force bool) {
 		time.Sleep(delay)
 	}
 
-	file, release, err := mf.acquireHandle()
+	file, lease, err := mf.acquireHandle()
 	if err != nil {
 		mf.clearPendingKey(key)
 		return
 	}
-	defer release()
+	defer lease.release()
 	mf.cacheMu.RLock()
 	entry, ok := mf.sectors[key]
 	dirty := ok && entry.dirty
@@ -1456,6 +1529,13 @@ type ioAverages struct {
 	mu     sync.Mutex
 	reads  movingAverage
 	writes movingAverage
+
+	// Le letture dello stesso tick dell'orologio grossolano si contano con
+	// un'add atomica e si piegano nella media una volta per tick: dentro un
+	// tick il fattore di decadimento è 1, quindi il risultato non cambia, ma
+	// il nodo radice del trie non prende più un mutex a ogni settore letto.
+	pendingReads atomic.Uint64
+	pendingTick  atomic.Int64
 }
 
 func newIOAverages(window time.Duration) *ioAverages {
@@ -1469,9 +1549,22 @@ func (avg *ioAverages) recordRead(count float64, now time.Time) {
 	if avg == nil {
 		return
 	}
+	ts := now.UnixNano()
+	if count >= 1 && count == math.Trunc(count) && avg.pendingTick.Load() == ts {
+		avg.pendingReads.Add(uint64(count))
+		return
+	}
 	avg.mu.Lock()
 	defer avg.mu.Unlock()
+	avg.foldReadsLocked()
+	avg.pendingTick.Store(ts)
 	avg.reads.add(count, now, avg.window)
+}
+
+func (avg *ioAverages) foldReadsLocked() {
+	if n := avg.pendingReads.Swap(0); n > 0 {
+		avg.reads.add(float64(n), time.Unix(0, avg.pendingTick.Load()), avg.window)
+	}
 }
 
 func (avg *ioAverages) recordWrite(count float64, now time.Time) {
@@ -1489,6 +1582,7 @@ func (avg *ioAverages) needScore(cfg cachePolicyConfig) float64 {
 	}
 	avg.mu.Lock()
 	defer avg.mu.Unlock()
+	avg.foldReadsLocked()
 	return avg.writes.value*cfg.writeWeight + avg.reads.value*cfg.readWeight
 }
 

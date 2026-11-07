@@ -216,6 +216,44 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   every query is freshly random — image-sign-db draws new constellations each round, so no seed set
   ever recurs. `cache=off` per recall (or `graph_cache_enabled=0`) is the escape hatch; do not assume
   the cache is free for a scan-shaped workload.
+- **Main-key rows are cached write-through, never write-back.** `MainKeysTable` keeps its file
+  uncached on purpose: `INSERT` writes the main-key row to the OS *before* the trie entry that names
+  it, and a sector cache with deferred flush would let a pair reach disk while its row did not, so a
+  restart could re-issue that key to a different value. The row cache (`mainKeyRowCache`,
+  [`tables.go`](src/tables.go)) only saves the *read*: direct-mapped, one slot per row owned by the
+  row's lock stripe, filled under that stripe's lock and refreshed after every successful `pwrite`
+  (dropped after a failed one). Without it every payload read cost a `pread` — 40% of the CPU of a
+  `GRAPH_RECALL`. Any new main-key write path must go through `writeEntryToFile`.
+- **A file this process creates keeps its descriptor.** `ManagedFile.ensureFileExists` is one
+  `open(O_CREATE|O_EXCL)`: `EEXIST` leaves an existing file lazily closed as before, while a created
+  file keeps its handle and answers `Created()`, which lets `PairTable.loadHeader` skip reading a
+  header that cannot exist yet. The old stat → mkdir → open → close → open sequence cost every new
+  trie node two opens, and on APFS the immediate reopen of a just-closed file was ~80% of a
+  `PAIR_SET` on a fresh key (392 µs → 32 µs once removed).
+- **Read paths must not take a database-wide lock.** Three did, and with them eight connections read
+  *slower* than one: `loadJump` under `jumpMu`, the payload LRU under one mutex, and
+  `pairTableCache.Touch` on every node visit. Now the jump cache and payload cache are sharded
+  (32 / 16 shards) and `loadJump`'s hit path takes only a shard read lock — fills and refreshes still
+  happen under `jumpMu`, after the file write, which is what keeps the cache coherent with
+  `jumps.bin`; `db.jumpNodes` is an `atomic.Pointer` because it is read without `jumpMu`. LRU
+  "move to front" for jumps and open pair tables is rate-limited to once per 50 ms per entry.
+  A new cache on a read path should follow the same shape: shard it, and keep the exact-LRU
+  bookkeeping off the hit path.
+- **Bookkeeping timestamps use the coarse clock.** `coarseNowNanos` ([`file_manager.go`](src/file_manager.go),
+  10 ms resolution) feeds handle/node `lastUsed`, sector LRU stamps and the IO moving averages, all of
+  whose consumers think in seconds or windows. `time.Now` per IO was ~18% of recall CPU. Reads within
+  one tick are counted atomically and folded into the moving average once per tick (the decay factor
+  inside a tick is 1, so the average is unchanged). Use `time.Now` only where precision matters.
+- **Do not size a work queue on the branch fan-out.** `parallelSummarizePairEntries` once allocated
+  `2 × branchCount` task slots — 131,584 at stride 2, ~7 MB on *every* `PAIR_SUMMARY`, even for a
+  twenty-key prefix. The walk drains inline when the queue is full, so the queue is bounded per worker
+  (`summaryQueuePerWorker`). Error labels for trie walks (`pairWalkLabel`) are formatted only when the
+  rare error is actually built.
+- **The prediction-table directory is listed once.** `PredictionManager` keeps an `onDisk` name index
+  built by a single `ReadDir` and updated by `Get` when it creates a table — the manager is the only
+  writer of `prediction_*` files. `Get` used to re-read the whole database directory (every
+  `values_*.table` included) on each `PREDICT_*` call, and `GetExisting` cost two `stat`s per
+  `GRAPH_RECALL`. Tables now open lazily by name; `ListTables` still opens all of them.
 - **Payload cache must be invalidated on mutation.** `DELETE`/`EDIT` MUST call
   [`invalidatePayload`](src/database.go); the cache copies bytes on `Get`/`Add`
   ([`cloneBytes`](src/cache.go)) so callers may not mutate returned slices in place.
@@ -661,7 +699,8 @@ and the glue handlers for prediction, cluster, and graph commands. Most feature 
 - **Scan / summary / reduce:** `PairScanWithOptions`, `PairSummaryWithOptions`, `handlePairReduce`,
   `reduceWithPayload`, `collectPairEntries`/`walkPairTable` (scan),
   `parallelSummarizePairEntries`/`walkPairSummary` (summary), prefix resolution
-  (`resolveScanPrefix`/`resolveSummaryPrefix`, `selectPairBranch`, `readBranchEntry`,
+  (`resolveScanPrefix`/`resolveSummaryPrefix`, `selectPairBranch`, `readBranchEntry` — both take a
+  lazy `pairWalkLabel`, never a pre-formatted string,
   `branchMatchesPartial`), cursor helpers (`comparePrefixToCursor`, `nextCursorForPrefix`),
   accumulators, and the async reduce handlers.
 - **The two walks are deliberately different.** A **scan** is ordered and sequential
@@ -704,7 +743,9 @@ micro-command ([`micro_del.go`](src/micro_del.go)); the rest it calls directly.
 The four on-disk table abstractions. Each maps a logical structure onto files (via
 [`file_manager.go`](src/file_manager.go) for values/pairs).
 
-- **Key types:** `MainKeysTable` (per-key metadata, striped locks), `ValuesTable` (fixed-width blobs,
+- **Key types:** `MainKeysTable` (per-key metadata, striped locks, write-through `mainKeyRowCache`
+  — 64 rows per stripe for the main file, 8 for a sharded lane; `mainKeyHash` is the allocation-free
+  FNV-1a both the stripes and the slots use), `ValuesTable` (fixed-width blobs,
   async write loop), `RecycleTable` (LIFO tombstone stack per value size), `PairTable` (a single trie
   node in the adaptive LIST/DENSE container), plus the `pairTableTracker` interface the fd-cache
   implements.
@@ -725,6 +766,8 @@ The four on-disk table abstractions. Each maps a logical structure onto files (v
   through the cache rather than closing files directly. In-memory `mode`/`count` survive fd eviction
   (only the `*ManagedFile` is released), so the header is read once at open — never re-read it under
   a read lock. Do not bulk-read a dense span with one `ReadAt` (see the sparse-file contract above).
+  A LIST point read borrows its body buffer from `listBodyPool`; the body must not escape
+  `ReadEntry`, which is what makes the pool safe.
 
 #### [`src/helpers.go`](src/helpers.go)
 
@@ -738,12 +781,20 @@ Small value/key utilities used across the engine.
 
 #### [`src/cache.go`](src/cache.go)
 
-Bounded LRU payload cache keyed by `<value_size, table_id, entry_id>`.
+Bounded LRU payload cache keyed by `<value_size, table_id, entry_id>`, sharded so concurrent reads
+do not serialize: 16 shards from `payloadCacheShardThreshold` (4,096) entries up, one exact LRU below
+it. Each shard owns an exact share of both ceilings (`distribute`), so the shard maxima sum to the
+configured totals.
 
-- **Key symbols:** `payloadCache`, `newPayloadCacheFromConfig`, `Get`/`Add`/`Invalidate`, `Resize`/`Enabled`,
-  `evictIfNeeded`, `Stats` (feeds `SYSTEM_STATS`), `advisoryBypassBytesLocked`, `cloneBytes`.
+- **Key symbols:** `payloadCache` (an `atomic.Pointer` to the current `payloadCacheLayout`),
+  `payloadCacheShard`, `newPayloadCacheFromConfig`, `Get`/`Add`/`Invalidate`, `Resize`/`Enabled`,
+  `evictIfNeeded`, `Stats` (feeds `SYSTEM_STATS`; aggregates shards plus retired counters),
+  `payloadCacheAdvisoryBypassBytes`, `cloneBytes`.
+- **Resize:** with an unchanged shard count the shares are updated in place and the contents survive;
+  crossing the threshold installs an empty layout (a cache losing its contents changes no answer).
 - **Tests:** [`cache_test.go`](src/cache_test.go) covers copy isolation, bounded eviction,
-  disable/re-enable and concurrent access while the limits change (`-race`).
+  disable/re-enable, concurrent access while the limits change (`-race`), the sharded layout's exact
+  shares and counters across a relayout, and the main-key row cache of [`tables.go`](src/tables.go).
 - **Common mistakes:** entries are copied in and out; do not retain or mutate the returned slice. Size
   budget is entries **and** bytes — both caps apply. The object stays non-nil while disabled so
   `DB_CONFIG` can re-enable it without racing a pointer replacement; use `Enabled`, not `nil`, for state.
@@ -804,8 +855,11 @@ Persists jump nodes (collapsed unique suffixes) in `pair_jumps/jumps.bin` + `ind
 Both files are opened **once** and held for the life of the database (`ensureJumpStoreLocked` is a
 one-shot initialiser, `closeJumpStore` releases them from `Database.shutdown`), the append offset of
 `jumps.bin` is tracked in memory rather than re-derived with a `Seek`, and resolved nodes are held in
-a `jumpCache` LRU (`defaultJumpCacheEntries`). Every mutation path already runs under `jumpMu`, which
-is what makes the cache coherent — `writeJumpLocked` refreshes it and `deleteJump` drops the entry.
+a `jumpCache` LRU (`defaultJumpCacheEntries`, 32 independently locked shards). Every fill and
+mutation runs under `jumpMu` after the file write, which is what makes the cache coherent —
+`writeJumpLocked` refreshes it and `deleteJump` drops the entry — so `loadJump` answers a hit
+*without* `jumpMu` (a shard read lock and a clone), and only a miss serializes on it. That hit path
+was 58% of the lock contention of parallel `PAIR_GET`s.
 
 - **Key symbols:** `JumpNode`, `jumpCache`, `createJump`, `loadJump`/`loadJumpFromIndexLocked`,
   `writeJump`, `deleteJump`, `ensureJumpStoreLocked`, `closeJumpStore`,
@@ -833,6 +887,10 @@ memory-pressure eviction, an fd cap, and a checkpoint controller.
   `markDirty`, `queueFlush`, idle handle close/reopen), `acquireHandle`/`syncHandle` (the only ways
   to touch `ManagedFile.file`), `cachePolicyConfig` + `loadCachePolicyFromEnv` (the `CHEETAH_CACHE_*`
   knobs).
+- **Creation and the lease:** `ensureFileExists` creates with one exclusive open and keeps the
+  descriptor (`Created()`); `acquireHandle` returns a `handleLease` *value* whose `release` drops the
+  pin — the closure it used to return was a heap allocation on every IO. `openFileWithReclaimFlags`
+  gives the exclusive open the same `EMFILE` recovery as an ordinary one.
 - **Handle contract:** `ManagedFile.file` is guarded by `handleMu` (a `sync.RWMutex`). Every read or
   write pins it through `acquireHandle`, which opens the file if needed and keeps the lock held until
   the returned release func runs; `closeHandle`/`forceCloseHandle` take the write lock, so a
@@ -1014,7 +1072,12 @@ Per-database registry of named prediction tables, sanitizing table names into
 `prediction_<name>.table` paths.
 
 - **Key symbols:** `PredictionManager`, `Get` (open-or-create), `GetExisting` (optional read without
-  creating an empty table), `tablePaths`, `sanitizeTableName`, `ListTables`, `Close`.
+  creating an empty table), `tablePaths`, `sanitizeTableName` (regex only for a name that needs it),
+  `ListTables`, `Close`, `ensureOnDiskLocked` (the one-time name index), `ensureTablesLocked` (opens
+  every listed table, for `ListTables` only).
+- **Common mistakes:** the `onDisk` index is authoritative only because this manager is the sole
+  writer of `prediction_*` files. A new path that creates one (a fork transfer writing files
+  directly, say) must go through `Get` or add the name, or `GetExisting` will report it missing.
 
 ### Graph store
 
@@ -1665,6 +1728,22 @@ throughput harness gated by `CHEETAHDB_BENCH=1` and tuned by `CHEETAHDB_BENCH_DU
 _VALUE_SIZE`; `CHEETAHDB_BENCH_SHARDED_KEYS=1` selects the optional slot allocator. Writes logs a
 client would rotate under `var/eval_logs/` (untracked).
 
+#### [`src/command_perf_bench_test.go`](src/command_perf_bench_test.go)
+
+The per-command benchmark used to find dispatcher-wide and per-command costs: one stride-2 database
+populated once (`CHEETAHDB_CMD_BENCH_SCALE` values/pairs/records, a quarter as many graph nodes with
+four edges each, 64 prediction rows), then `BenchmarkCommandMix` measures ~20 representative commands
+one by one — reads, updates, *fresh-key* inserts (the case that creates trie nodes), scans, summaries,
+graph point/adjacency/query/recall, record get/set, `PREDICT_QUERY`, a miss and an unknown command —
+and `BenchmarkCommandMixParallel` runs the reads from all cores to expose global locks. Not gated (a
+`go test -bench` opt-in already). Profile a case with `-cpuprofile`/`-memprofile`/`-mutexprofile`,
+focusing on `BenchmarkCommandMix.func` so fixture setup is excluded; for wall-time waits on macOS use
+`-trace` and `go tool trace -pprof=syscall`.
+
+```bash
+go test -run '^$' -bench 'BenchmarkCommandMix' -benchmem -benchtime=3000x ./src
+```
+
 ### Separate build targets (not part of the server binary)
 
 #### [`gold/basic.go`](gold/basic.go)
@@ -2145,6 +2224,34 @@ value; encoding those code units as UTF-8 a second time turns `é` into `Ã©` a
 - **Constraints:** the "GPU" backend is `webgpu-simulated` (CPU fan-out), not a real WebGPU binding.
   **Gaps:** driving `PREDICT_TRAIN` from ingest is a *client-side* TODO, not a server gap.
 
+### Command-path performance — Shipped (measured)
+
+- **Behavior:** no protocol change; the same responses, cheaper. Found with
+  [`BenchmarkCommandMix`](src/command_perf_bench_test.go) on a stride-2 database (2,000 values/
+  pairs/records, 500 nodes × 4 edges), Apple M1 Pro, macOS/APFS, against the previous revision:
+
+  | Command | Before | After | What it was |
+  | --- | --- | --- | --- |
+  | `PAIR_SET` (fresh key) | 456 µs | 34 µs | create → close → reopen of every new node file |
+  | `GRAPH_EDGE_SET` | 548 µs | 73 µs | the same, three keys per edge |
+  | `PAIR_SUMMARY` (20-key prefix) | 593 µs, 7.4 MB | 36 µs, 38 KB | task queue sized on 65,792 branches |
+  | `PREDICT_QUERY` | 89 µs | 0.9 µs | `ReadDir` of the database directory per call |
+  | `GRAPH_RECALL` (2 seeds, 2 hops) | 1.48 ms, 1.2 MB | 0.52–0.92 ms, 0.28–0.44 MB | `stat` per recall, uncached main-key `pread`, over-sized preallocation, `time.Now` per IO |
+  | `READ` | 1.37 µs | 0.52 µs | main-key `pread` |
+  | `PAIR_GET` | 2.8 µs | 1.5 µs | per-call `Sprintf` label, closure per IO, LIST body copy |
+
+  Eight concurrent readers (`BenchmarkCommandMixParallel`, `-cpu 8`): `READ` 1,670 → 211 ns/op,
+  `PAIR_GET` 3,027 → 928, `GRAPH_NEIGHBORS` 26.8 → 8.5 µs, `RECORD_GET` 3.5 → 1.4 µs. Before, eight
+  cores read `READ` slower than one.
+- **Owners:** [`file_manager.go`](src/file_manager.go), [`tables.go`](src/tables.go),
+  [`cache.go`](src/cache.go), [`jump_store.go`](src/jump_store.go),
+  [`prediction_manager.go`](src/prediction_manager.go), [`database.go`](src/database.go),
+  [`graph.go`](src/graph.go)/[`graph_recall.go`](src/graph_recall.go) (initial capacities).
+  The contracts each change must keep are under [Critical contracts](#critical-implementation-contracts).
+- **Gaps:** `GRAPH_RECALL` now spends its time decoding JSON edge records hydrated one by one;
+  `INSERT`/`EDIT` are bound by a synchronous main-key `pwrite` by design. See
+  [`NEXT_STEPS.md`](NEXT_STEPS.md).
+
 ### Cluster fork scheduling — Shipped topology / partial migration
 
 - **Behavior:** `CLUSTER_UPDATE`/`CLUSTER_STATUS`/`FORK_ASSIGN`/`CLUSTER_MOVE`/`CLUSTER_GOSSIP` place
@@ -2452,6 +2559,9 @@ seen in old docs are **client-side**; the server does not read them.
 | Prefix overlaps: terminal beside a jump, sibling-safe delete, strict-prefix keys | [`TestJumpTerminalOverlaps`](src/pair_adaptive_test.go) |
 | Set/get/delete/scan round trip over overlapping keys, both strides | [`TestPairSetGetDeleteRoundTrip`](src/pair_scan_test.go) |
 | Concurrent shared-prefix `PAIR_SET` retains every acknowledged mapping | [`TestConcurrentPairSetSharedAncestors`](src/pair_scan_test.go) |
+| Payload cache: exact shard shares, sharded invalidation, cumulative counters across a relayout | [`TestPayloadCacheShardedLayoutKeepsTotalsAndCounters`](src/cache_test.go) |
+| Main-key row cache is write-through and survives slot collisions | [`TestMainKeyRowCacheIsWriteThrough`](src/cache_test.go) |
+| Lock-free jump-cache reads never lose a confirmed key while writes split the jumps they cross (both strides, `-race`) | [`TestConcurrentPairReadsDuringJumpSplits`](src/pair_scan_test.go) |
 | Prefixes ending mid-branch at stride 2 (scan + summary) | [`TestPairScanMidChunkPrefix`](src/pair_scan_test.go), [`TestPairScanPrefixParityAcrossStrides`](src/pair_scan_test.go) |
 | `PAIR_SUMMARY` completes with a saturated task queue | [`TestPairSummaryDrainsSaturatedQueue`](src/pair_scan_test.go) |
 | `PAIR_PUT_BATCH`: pairs readable after a batch, indistinguishable from single writes, `x<HEX>` fields, per-item failure counts, stop-at-first-failure vs `continue_on_error`, opt-in assigned keys, malformed-request and item-cap rejection, dispatcher routing | [`pair_batch_test.go`](src/pair_batch_test.go) (8 tests) |
@@ -2460,6 +2570,7 @@ seen in old docs are **client-side**; the server does not read them.
 | `ManagedFile` handle + sector-cache lifecycle under concurrent IO (`-race`) | [`TestManagedFileConcurrentHandleLifecycle`](src/file_manager_test.go) |
 | Repeated shutdown: `Database.Close` / `Engine.Close` are idempotent | [`TestDatabaseCloseIsIdempotent`](src/lifecycle_test.go), [`TestEngineCloseIsIdempotent`](src/lifecycle_test.go) |
 | Throughput / concurrency under load | [`TestCheetahDBBenchmark`](src/benchmark_test.go) (gated by `CHEETAHDB_BENCH=1`) |
+| Per-command latency/allocations and parallel read scaling | [`BenchmarkCommandMix`, `BenchmarkCommandMixParallel`](src/command_perf_bench_test.go) (`-bench`) |
 | Graph edge lifecycle + query | [`TestGraphEdgeLifecycleAndQuery`](src/graph_test.go) |
 | `GRAPH_QUERY` parser rules | [`TestParseGraphQueryRules`](src/graph_test.go), [`TestGraphQueryRelationalParserRejectsUnboundedOrMalformedPlans`](src/graph_query_test.go) |
 | SQL-like WHERE, JOIN, INCLUDE/EXCLUDE, projection, streamed GROUP BY and bounds | [`graph_query_test.go`](src/graph_query_test.go) |
@@ -2539,7 +2650,7 @@ seen in old docs are **client-side**; the server does not read them.
 | Python binder against a live server (KV, binary, batch, hidden pairs, paging, recall, jobs, reset, text/binary query completion/distinct/count) | [`binders/python/tests/test_integration.py`](binders/python/tests/test_integration.py) (`CHEETAH_INTEGRATION=1`) |
 
 **Known test gaps:** no focused coverage for prediction-table train/inherit, cluster
-scheduling/gossip, the payload cache, or remaining cursor pagination edge cases (filtered graph paging is covered). Jump split/promote cycles are
+scheduling/gossip, or remaining cursor pagination edge cases (filtered graph paging is covered). Jump split/promote cycles are
 now exercised indirectly by the randomized overlap tests, not by a targeted unit test. Add tests alongside changes in those areas. The graph subsystem now has both in-process unit
 coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path over TCP
 ([`demo/graph-web_nlg/main_test.go`](demo/graph-web_nlg/main_test.go)).

@@ -363,6 +363,66 @@ func TestConcurrentPairSetSharedAncestors(t *testing.T) {
 	}
 }
 
+// TestConcurrentPairReadsDuringJumpSplits legge chiavi già confermate mentre
+// uno scrittore continua a spezzare i jump che quelle letture attraversano.
+// loadJump consulta la cache dei jump senza jumpMu: il test (con -race) tiene
+// fermo che una lettura veda sempre il nodo vecchio o quello nuovo, mai un
+// nodo a metà, e che nessuna chiave confermata sparisca.
+func TestConcurrentPairReadsDuringJumpSplits(t *testing.T) {
+	const confirmed = 128
+	const added = 512
+	for _, stride := range []int{1, 2} {
+		t.Run(fmt.Sprintf("stride%d", stride), func(t *testing.T) {
+			db := newAdaptiveTestDB(t, stride, true, 4096)
+			for i := 0; i < confirmed; i++ {
+				if err := db.setPairValue([]byte(fmt.Sprintf("ctx:%04x:base", i)), uint64(i+1), false); err != nil {
+					t.Fatalf("seed: %v", err)
+				}
+			}
+			stop := make(chan struct{})
+			failures := make(chan string, 16)
+			var readers sync.WaitGroup
+			for r := 0; r < 6; r++ {
+				r := r
+				readers.Add(1)
+				go func() {
+					defer readers.Done()
+					for n := r; ; n++ {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						i := n % confirmed
+						got, err := db.getPairValue([]byte(fmt.Sprintf("ctx:%04x:base", i)))
+						if err != nil || got != uint64(i+1) {
+							select {
+							case failures <- fmt.Sprintf("key %d: got %d err %v", i, got, err):
+							default:
+							}
+							return
+						}
+					}
+				}()
+			}
+			// Ogni scrittura condivide un prefisso lungo con una chiave
+			// confermata e quindi spezza il jump che la porta.
+			for i := 0; i < added; i++ {
+				key := []byte(fmt.Sprintf("ctx:%04x:bas%c%d", i%confirmed, 'a'+byte(i%26), i))
+				if err := db.setPairValue(key, uint64(10000+i), false); err != nil {
+					t.Fatalf("split write %q: %v", key, err)
+				}
+			}
+			close(stop)
+			readers.Wait()
+			close(failures)
+			for failure := range failures {
+				t.Error(failure)
+			}
+		})
+	}
+}
+
 // TestPairPurgeSharedAncestors pretende che PAIR_PURGE cancelli davvero tutte
 // le chiavi sotto il prefisso, e che lo scan successivo sia vuoto.
 //

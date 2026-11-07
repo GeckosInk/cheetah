@@ -106,7 +106,113 @@ func TestPayloadCacheEntryBudgetFollowsTheByteBudget(t *testing.T) {
 	// E la cache costruita dal config lo applica davvero.
 	cfg := defaultConfig().DatabaseDefaults
 	cache := newPayloadCacheFromConfig(cfg)
-	if cache.maxEntries != derived {
-		t.Fatalf("newPayloadCacheFromConfig ignored the derived cap: %d vs %d", cache.maxEntries, derived)
+	if cache.layout.Load().maxEntries != derived {
+		t.Fatalf("newPayloadCacheFromConfig ignored the derived cap: %d vs %d", cache.layout.Load().maxEntries, derived)
+	}
+}
+
+// Sopra la soglia la cache è divisa in shard: i tetti devono restare quelli
+// configurati (somma esatta delle quote), l'invalidazione deve trovare la
+// voce nel suo shard, e un Resize che attraversa la soglia deve conservare i
+// contatori cumulativi.
+func TestPayloadCacheShardedLayoutKeepsTotalsAndCounters(t *testing.T) {
+	const entries = payloadCacheShardThreshold * 2
+	cache := newPayloadCache(entries, 1<<30)
+	if got := len(cache.layout.Load().shards); got != payloadCacheShardCount {
+		t.Fatalf("expected %d shards, got %d", payloadCacheShardCount, got)
+	}
+	sum := 0
+	for _, shard := range cache.layout.Load().shards {
+		sum += shard.maxEntries
+	}
+	if sum != entries {
+		t.Fatalf("shard shares sum to %d, want %d", sum, entries)
+	}
+	key := func(i int) payloadCacheKey {
+		return payloadCacheKey{size: uint32(4 + i%7), tableID: uint32(i / 65536), entryID: uint16(i)}
+	}
+	for i := 0; i < entries*2; i++ {
+		cache.Add(key(i), []byte("data"))
+	}
+	stats := cache.Stats()
+	if stats.Entries > entries || stats.MaxEntries != entries || stats.Evictions == 0 {
+		t.Fatalf("sharded cache escaped its ceiling: %+v", stats)
+	}
+	last := key(entries*2 - 1)
+	if _, ok := cache.Get(last); !ok {
+		t.Fatal("most recent entry missing")
+	}
+	cache.Invalidate(last)
+	if _, ok := cache.Get(last); ok {
+		t.Fatal("invalidated entry still served")
+	}
+	before := cache.Stats()
+	cache.Resize(100, 1<<30)
+	if got := len(cache.layout.Load().shards); got != 1 {
+		t.Fatalf("small cache kept %d shards", got)
+	}
+	after := cache.Stats()
+	if after.Hits != before.Hits || after.Misses != before.Misses || after.Evictions < before.Evictions {
+		t.Fatalf("resize lost cumulative counters: before %+v after %+v", before, after)
+	}
+	if after.Entries != 0 || after.MaxEntries != 100 {
+		t.Fatalf("relayout kept stale entries or limits: %+v", after)
+	}
+}
+
+// La cache delle righe di main_keys è write-through: una lettura dopo una
+// sovrascrittura deve vedere il valore nuovo, e il file deve averlo già.
+func TestMainKeyRowCacheIsWriteThrough(t *testing.T) {
+	manager := NewFileManager(0, nil)
+	defer manager.Close()
+	table, err := NewMainKeysTable(manager, t.TempDir()+"/main_keys.table")
+	if err != nil {
+		t.Fatalf("NewMainKeysTable: %v", err)
+	}
+	defer table.Close()
+	entry := func(b byte) []byte {
+		e := make([]byte, MainKeysEntrySize)
+		for i := range e {
+			e[i] = b
+		}
+		return e
+	}
+	// Due chiavi che cadono nello stesso posto della cache si sfrattano a
+	// vicenda: la lettura deve comunque tornare al file e restare corretta.
+	stripe, idx := table.rows.slotFor(1)
+	collider := uint64(0)
+	for k := uint64(2); k < 1<<24; k++ {
+		if s, i := table.rows.slotFor(k); s == stripe && i == idx {
+			collider = k
+			break
+		}
+	}
+	if collider == 0 {
+		t.Fatal("no colliding key found")
+	}
+	keys := []uint64{1, 2, 3, collider}
+	for i, key := range keys {
+		if err := table.WriteEntry(key, entry(byte(i+1))); err != nil {
+			t.Fatalf("WriteEntry(%d): %v", key, err)
+		}
+	}
+	for round := 0; round < 2; round++ {
+		for i, key := range keys {
+			got, err := table.ReadEntry(key)
+			if err != nil || got[0] != byte(i+1) {
+				t.Fatalf("round %d key %d: got %v err %v", round, key, got, err)
+			}
+			got[0] = 0xFF // il chiamante può mutare la sua copia
+		}
+	}
+	if err := table.WriteEntry(2, entry(9)); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	if got, _ := table.ReadEntry(2); got[0] != 9 {
+		t.Fatalf("cached row is stale after overwrite: %v", got)
+	}
+	raw := make([]byte, MainKeysEntrySize)
+	if _, err := table.file.ReadAt(raw, 2*MainKeysEntrySize); err != nil || raw[0] != 9 {
+		t.Fatalf("write did not reach the file: %v %v", raw, err)
 	}
 }

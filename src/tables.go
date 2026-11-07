@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"os"
 	"sync"
@@ -22,9 +21,31 @@ type MainKeysTable struct {
 	file  *ManagedFile
 	path  string
 	locks []sync.RWMutex // Lock striping
+
+	// rows è una cache write-through delle righe, direct-mapped e divisa per
+	// stripe (vedi mainKeyRowCache). Il file resta senza cache di settore di
+	// proposito: una riga di main_keys va al sistema operativo *prima* che il
+	// nome nel trie che la indica venga scritto, e una cache write-back
+	// romperebbe quell'ordine dopo un crash del processo. Qui la scrittura
+	// resta un pwrite immediato; la cache risparmia solo la lettura, che
+	// senza di essa era una syscall per ogni payload letto (il 40% della CPU
+	// di un GRAPH_RECALL).
+	rows *mainKeyRowCache
 }
 
+// Righe per stripe della cache di main_keys: 1024 stripe × 64 = 65.536 righe
+// (~1,5 MiB) per la tabella principale; una corsia del sharding ne tiene
+// meno, perché le corsie attive sono tante quante gli scrittori concorrenti.
+const (
+	mainKeyRowsPerStripe     = 64
+	mainKeySlotRowsPerStripe = 8
+)
+
 func NewMainKeysTable(manager *FileManager, path string) (*MainKeysTable, error) {
+	return newMainKeysTableWithCache(manager, path, mainKeyRowsPerStripe)
+}
+
+func newMainKeysTableWithCache(manager *FileManager, path string, rowsPerStripe int) (*MainKeysTable, error) {
 	opts := ManagedFileOptions{
 		CacheEnabled:     false,
 		SectorSize:       defaultSectorSize,
@@ -38,32 +59,38 @@ func NewMainKeysTable(manager *FileManager, path string) (*MainKeysTable, error)
 		file:  file,
 		path:  path,
 		locks: make([]sync.RWMutex, KeyStripeCount),
+		rows:  newMainKeyRowCache(rowsPerStripe),
 	}, nil
 }
 
+// mainKeyHash è FNV-1a sugli 8 byte big-endian della chiave, la stessa
+// funzione che lo striping usava tramite hash/fnv, senza le due allocazioni
+// per chiamata (l'hasher e il buffer della chiave).
+func mainKeyHash(key uint64) uint64 {
+	h := uint64(14695981039346656037)
+	for shift := 56; shift >= 0; shift -= 8 {
+		h ^= uint64(byte(key >> uint(shift)))
+		h *= 1099511628211
+	}
+	return h
+}
+
 func (t *MainKeysTable) getLock(key uint64) *sync.RWMutex {
-	hasher := fnv.New64a()
-	hasher.Write(binary.BigEndian.AppendUint64(nil, key))
-	return &t.locks[hasher.Sum64()%KeyStripeCount]
+	return &t.locks[mainKeyHash(key)%KeyStripeCount]
 }
 
 func (t *MainKeysTable) ReadEntry(key uint64) ([]byte, error) {
 	lock := t.getLock(key)
 	lock.RLock()
 	defer lock.RUnlock()
-
-	entry := make([]byte, MainKeysEntrySize)
-	_, err := t.file.ReadAt(entry, int64(key)*MainKeysEntrySize)
-	return entry, err
+	return t.readEntryFromFile(key)
 }
 
 func (t *MainKeysTable) WriteEntry(key uint64, entry []byte) error {
 	lock := t.getLock(key)
 	lock.Lock()
 	defer lock.Unlock()
-
-	_, err := t.file.WriteAt(entry, int64(key)*MainKeysEntrySize)
-	return err
+	return t.writeEntryToFile(key, entry)
 }
 
 func (t *MainKeysTable) Close() {
@@ -72,15 +99,113 @@ func (t *MainKeysTable) Close() {
 	}
 }
 
-// Metodi senza lock (per uso interno quando il lock Γö£┬┐ giΓö£├í acquisito)
+// Metodi senza lock (per uso interno quando il lock della stripe è già
+// acquisito, in lettura o in scrittura). Il lock della stripe esclude le
+// scritture sulla stessa riga per tutta la lettura dal file, quindi ciò che
+// finisce in cache è sempre il contenuto corrente.
 func (t *MainKeysTable) readEntryFromFile(key uint64) ([]byte, error) {
+	if entry, ok := t.rows.get(key); ok {
+		return entry, nil
+	}
 	entry := make([]byte, MainKeysEntrySize)
-	_, err := t.file.ReadAt(entry, int64(key)*MainKeysEntrySize)
-	return entry, err
+	if _, err := t.file.ReadAt(entry, int64(key)*MainKeysEntrySize); err != nil {
+		return entry, err
+	}
+	t.rows.put(key, entry)
+	return entry, nil
 }
+
 func (t *MainKeysTable) writeEntryToFile(key uint64, entry []byte) error {
 	_, err := t.file.WriteAt(entry, int64(key)*MainKeysEntrySize)
-	return err
+	if err != nil {
+		// Lo stato su disco è incerto: meglio rileggerlo che servirne uno
+		// presunto.
+		t.rows.drop(key)
+		return err
+	}
+	t.rows.put(key, entry)
+	return nil
+}
+
+// mainKeyRowCache è direct-mapped: ogni riga ha un solo posto possibile, e
+// quel posto appartiene alla stessa stripe della riga, così il lock della
+// stripe serializza già scritture e letture della riga. Il mutex per stripe
+// protegge solo il posto, conteso tra righe diverse della stessa stripe
+// (due lettori in RLock possono riempirlo insieme).
+type mainKeyRowCache struct {
+	perStripe int
+	stripes   []mainKeyRowStripe
+}
+
+type mainKeyRowStripe struct {
+	mu    sync.Mutex
+	slots []mainKeyRowSlot
+}
+
+type mainKeyRowSlot struct {
+	key   uint64
+	valid bool
+	entry [MainKeysEntrySize]byte
+}
+
+func newMainKeyRowCache(perStripe int) *mainKeyRowCache {
+	if perStripe <= 0 {
+		return nil
+	}
+	return &mainKeyRowCache{perStripe: perStripe, stripes: make([]mainKeyRowStripe, KeyStripeCount)}
+}
+
+func (c *mainKeyRowCache) slotFor(key uint64) (*mainKeyRowStripe, int) {
+	h := mainKeyHash(key)
+	stripe := &c.stripes[h%KeyStripeCount]
+	return stripe, int((h / KeyStripeCount) % uint64(c.perStripe))
+}
+
+func (c *mainKeyRowCache) get(key uint64) ([]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
+	stripe, idx := c.slotFor(key)
+	stripe.mu.Lock()
+	defer stripe.mu.Unlock()
+	if stripe.slots == nil {
+		return nil, false
+	}
+	slot := &stripe.slots[idx]
+	if !slot.valid || slot.key != key {
+		return nil, false
+	}
+	entry := make([]byte, MainKeysEntrySize)
+	copy(entry, slot.entry[:])
+	return entry, true
+}
+
+func (c *mainKeyRowCache) put(key uint64, entry []byte) {
+	if c == nil || len(entry) != MainKeysEntrySize {
+		return
+	}
+	stripe, idx := c.slotFor(key)
+	stripe.mu.Lock()
+	if stripe.slots == nil {
+		stripe.slots = make([]mainKeyRowSlot, c.perStripe)
+	}
+	slot := &stripe.slots[idx]
+	slot.key = key
+	slot.valid = true
+	copy(slot.entry[:], entry)
+	stripe.mu.Unlock()
+}
+
+func (c *mainKeyRowCache) drop(key uint64) {
+	if c == nil {
+		return
+	}
+	stripe, idx := c.slotFor(key)
+	stripe.mu.Lock()
+	if stripe.slots != nil && stripe.slots[idx].key == key {
+		stripe.slots[idx].valid = false
+	}
+	stripe.mu.Unlock()
 }
 
 // --- ValuesTable ---
@@ -464,6 +589,8 @@ type PairTable struct {
 	mu       sync.RWMutex
 	span     int // dense capacity = codec branchCount (logical branch space)
 	lastUsed atomic.Int64
+	// lruTouched è l'ultimo spostamento nell'LRU di pairTableCache (vedi Touch).
+	lruTouched atomic.Int64
 
 	// Adaptive container state (protected by mu). A node stores its entries as a
 	// sorted, binary-searched LIST while sparse and densifies into a direct-mapped
@@ -573,6 +700,12 @@ func NewPairTable(manager *FileManager, tracker pairTableTracker, tableID uint32
 // (freshly created, possibly zero-preallocated) is treated as an empty node in
 // the database's default mode; the header is materialised on the first write.
 func (t *PairTable) loadHeader(file *ManagedFile) error {
+	if file.Created() {
+		// Appena creato: non c'è intestazione da leggere, e la lettura
+		// costerebbe un IO su un file di soli zeri.
+		t.setDefaultModeLocked()
+		return nil
+	}
 	hdr := make([]byte, PairHeaderSize)
 	n, err := file.ReadAt(hdr, 0)
 	if err != nil && err != io.EOF {
@@ -586,13 +719,17 @@ func (t *PairTable) loadHeader(file *ManagedFile) error {
 		t.count = binary.BigEndian.Uint32(hdr[8:12])
 		return nil
 	}
+	t.setDefaultModeLocked()
+	return nil
+}
+
+func (t *PairTable) setDefaultModeLocked() {
 	if t.listEligible {
 		t.mode = PairModeList
 	} else {
 		t.mode = PairModeDense
 	}
 	t.count = 0
-	return nil
 }
 
 func (t *PairTable) writeHeaderLocked(file *ManagedFile) error {
@@ -700,7 +837,7 @@ func (t *PairTable) touch() {
 	if t == nil {
 		return
 	}
-	t.lastUsed.Store(time.Now().UnixNano())
+	t.lastUsed.Store(coarseNowNanos())
 }
 
 func (t *PairTable) ensureFile() (*ManagedFile, error) {
@@ -755,17 +892,34 @@ func (t *PairTable) ReadEntry(branchIndex uint32) ([]byte, error) {
 	if t.mode == PairModeDense {
 		return t.readDenseEntryLocked(file, branchIndex)
 	}
-	body, err := t.readListBodyLocked(file)
-	if err != nil {
+	entry := make([]byte, PairEntrySize)
+	if t.count == 0 {
+		return entry, nil
+	}
+	// Il corpo serve solo alla ricerca binaria e non esce da qui: un buffer
+	// in prestito evita un'allocazione fino a 4 KiB per ogni lettura puntuale
+	// di un nodo LIST.
+	recSize := t.keyWidth + PairEntrySize
+	buf := listBodyPool.Get().(*[]byte)
+	defer listBodyPool.Put(buf)
+	need := int(t.count) * recSize
+	if cap(*buf) < need {
+		*buf = make([]byte, need)
+	}
+	body := (*buf)[:need]
+	if err := readSpanTolerant(file, body, PairHeaderSize); err != nil {
 		return nil, err
 	}
-	entry := make([]byte, PairEntrySize)
 	if pos, found := t.listSearchLocked(body, branchIndex); found {
-		recSize := t.keyWidth + PairEntrySize
 		copy(entry, body[pos*recSize+t.keyWidth:pos*recSize+recSize])
 	}
 	return entry, nil
 }
+
+var listBodyPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, defaultPairListMaxBytes+64)
+	return &b
+}}
 
 func (t *PairTable) WriteEntry(branchIndex uint32, entry []byte) error {
 	if len(entry) < PairEntrySize {

@@ -1757,6 +1757,10 @@ func (db *Database) graphDeletePairAndPayload(pairKey []byte) (bool, error) {
 	return deleted, err
 }
 
+// graphAdjacencyInitialCap è la capacità iniziale dei risultati di
+// graphScanAdjacency e dei link di graphRecallLinks.
+const graphAdjacencyInitialCap = 16
+
 func (db *Database) graphScanAdjacency(
 	prefix []byte,
 	limit int,
@@ -1764,7 +1768,10 @@ func (db *Database) graphScanAdjacency(
 	filter func(*GraphEdgeRecord) bool,
 ) ([]GraphEdgeRecord, []byte, error) {
 	limit = graphNormalizeLimit(limit)
-	out := make([]GraphEdgeRecord, 0, limit)
+	// La capacità iniziale è quella di una pagina, non del limite: un nodo
+	// con quattro archi interrogato con limit=256 riservava 256 record interi
+	// (il 40% dei byte allocati da un GRAPH_RECALL). append cresce se serve.
+	out := make([]GraphEdgeRecord, 0, min(limit, graphAdjacencyInitialCap))
 	pageSize := graphDefaultScanPage
 	if limit < pageSize {
 		pageSize = limit

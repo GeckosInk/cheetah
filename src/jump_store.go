@@ -8,6 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 var errJumpNodeMissing = errors.New("jump_node_missing")
@@ -47,54 +50,113 @@ func (n *JumpNode) clone() *JumpNode {
 	return &copied
 }
 
-// jumpCache è una LRU semplice sullo stesso schema di pairTableCache: la
-// coerenza è garantita dal fatto che ogni mutazione passa da jumpMu.
+// jumpCache è una LRU sullo stesso schema di pairTableCache: la coerenza è
+// garantita dal fatto che ogni riempimento e ogni mutazione passa da jumpMu.
 type jumpCache struct {
+	shards []jumpCacheShard
+}
+
+// jumpCacheShard è una LRU indipendente con il proprio lock. La cache è
+// divisa perché le letture la consultano senza jumpMu: con un solo lock
+// globale (prima era jumpMu stesso) ogni lettura del trie che attraversa un
+// jump si serializzava su tutte le connessioni, e PAIR_GET non guadagnava
+// nulla da otto core.
+type jumpCacheShard struct {
+	mu      sync.RWMutex
 	limit   int
 	order   *list.List
 	entries map[uint32]*list.Element
 }
 
+// jumpCacheItem è il valore di un elemento della LRU. touched limita gli
+// spostamenti in testa (che vogliono il lock esclusivo) a uno ogni
+// jumpCacheTouchInterval: il jump che porta un prefisso comune a tutte le
+// chiavi viene letto da ogni lookup, e spostarlo ogni volta serializzava di
+// nuovo le letture sul suo shard.
+type jumpCacheItem struct {
+	node    *JumpNode
+	touched atomic.Int64
+}
+
+const jumpCacheTouchInterval = int64(50 * time.Millisecond)
+
+const jumpCacheShards = 32
+
 func newJumpCache(limit int) *jumpCache {
 	if limit <= 0 {
 		return nil
 	}
-	return &jumpCache{
-		limit:   limit,
-		order:   list.New(),
-		entries: make(map[uint32]*list.Element, limit/8+1),
+	per := (limit + jumpCacheShards - 1) / jumpCacheShards
+	c := &jumpCache{shards: make([]jumpCacheShard, jumpCacheShards)}
+	for i := range c.shards {
+		c.shards[i] = jumpCacheShard{
+			limit:   per,
+			order:   list.New(),
+			entries: make(map[uint32]*list.Element, per/8+1),
+		}
 	}
+	return c
 }
 
+func (c *jumpCache) shard(id uint32) *jumpCacheShard {
+	// Gli id sono sequenziali: un mescolamento moltiplicativo li sparge.
+	return &c.shards[(id*2654435761)>>27%jumpCacheShards]
+}
+
+// get restituisce una copia del nodo, così il chiamante può usarla fuori dal
+// lock dello shard senza condividere il nodo in cache.
 func (c *jumpCache) get(id uint32) (*JumpNode, bool) {
 	if c == nil {
 		return nil, false
 	}
-	element, ok := c.entries[id]
+	s := c.shard(id)
+	s.mu.RLock()
+	element, ok := s.entries[id]
 	if !ok {
+		s.mu.RUnlock()
 		return nil, false
 	}
-	c.order.MoveToFront(element)
-	return element.Value.(*JumpNode), true
+	item := element.Value.(*jumpCacheItem)
+	node := item.node.clone()
+	now := coarseNowNanos()
+	stale := now-item.touched.Load() >= jumpCacheTouchInterval
+	s.mu.RUnlock()
+	if stale {
+		s.mu.Lock()
+		if current, ok := s.entries[id]; ok {
+			s.order.MoveToFront(current)
+			current.Value.(*jumpCacheItem).touched.Store(now)
+		}
+		s.mu.Unlock()
+	}
+	return node, true
 }
 
 func (c *jumpCache) put(node *JumpNode) {
 	if c == nil || node == nil {
 		return
 	}
-	if element, ok := c.entries[node.ID]; ok {
-		element.Value = node
-		c.order.MoveToFront(element)
+	s := c.shard(node.ID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := coarseNowNanos()
+	if element, ok := s.entries[node.ID]; ok {
+		item := &jumpCacheItem{node: node}
+		item.touched.Store(now)
+		element.Value = item
+		s.order.MoveToFront(element)
 		return
 	}
-	c.entries[node.ID] = c.order.PushFront(node)
-	for c.order.Len() > c.limit {
-		oldest := c.order.Back()
+	item := &jumpCacheItem{node: node}
+	item.touched.Store(now)
+	s.entries[node.ID] = s.order.PushFront(item)
+	for s.order.Len() > s.limit {
+		oldest := s.order.Back()
 		if oldest == nil {
 			return
 		}
-		c.order.Remove(oldest)
-		delete(c.entries, oldest.Value.(*JumpNode).ID)
+		s.order.Remove(oldest)
+		delete(s.entries, oldest.Value.(*jumpCacheItem).node.ID)
 	}
 }
 
@@ -102,9 +164,12 @@ func (c *jumpCache) drop(id uint32) {
 	if c == nil {
 		return
 	}
-	if element, ok := c.entries[id]; ok {
-		c.order.Remove(element)
-		delete(c.entries, id)
+	s := c.shard(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if element, ok := s.entries[id]; ok {
+		s.order.Remove(element)
+		delete(s.entries, id)
 	}
 }
 
@@ -171,6 +236,14 @@ func (db *Database) createJump(bytes []byte, hasTerminal bool, terminalKey uint6
 }
 
 func (db *Database) loadJump(id uint32) (*JumpNode, error) {
+	// Percorso caldo senza jumpMu: la cache è coerente perché chi la
+	// riempie o la aggiorna (miss qui sotto, writeJumpLocked, deleteJump) lo
+	// fa sotto jumpMu, dopo aver scritto il file. Un lettore concorrente vede
+	// il nodo vecchio o quello nuovo, esattamente come quando aspettava il lock.
+	if cached, ok := db.jumpNodes.Load().get(id); ok {
+		return cached, nil
+	}
+
 	db.jumpMu.Lock()
 	defer db.jumpMu.Unlock()
 
@@ -178,13 +251,13 @@ func (db *Database) loadJump(id uint32) (*JumpNode, error) {
 		return nil, err
 	}
 
-	if cached, ok := db.jumpNodes.get(id); ok {
-		return cached.clone(), nil
+	if cached, ok := db.jumpNodes.Load().get(id); ok {
+		return cached, nil
 	}
 
 	node, err := db.loadJumpFromIndexLocked(id)
 	if err == nil {
-		db.jumpNodes.put(node)
+		db.jumpNodes.Load().put(node)
 		return node.clone(), nil
 	}
 
@@ -210,7 +283,7 @@ func (db *Database) loadJump(id uint32) (*JumpNode, error) {
 	if writeErr := db.writeJumpLocked(legacy); writeErr == nil {
 		_ = db.deleteLegacyJumpFileLocked(id)
 	}
-	db.jumpNodes.put(legacy)
+	db.jumpNodes.Load().put(legacy)
 	return legacy.clone(), nil
 }
 
@@ -289,7 +362,7 @@ func (db *Database) writeJumpLocked(node *JumpNode) error {
 	if _, err := db.jumpIndexFile.WriteAt(offsetBuf, idToIndex(node.ID)); err != nil {
 		return err
 	}
-	db.jumpNodes.put(node.clone())
+	db.jumpNodes.Load().put(node.clone())
 	return nil
 }
 
@@ -304,7 +377,7 @@ func (db *Database) deleteJump(id uint32) error {
 	if err := db.zeroJumpIndexLocked(id); err != nil {
 		return err
 	}
-	db.jumpNodes.drop(id)
+	db.jumpNodes.Load().drop(id)
 	if db.jumpLegacyFiles {
 		if err := db.deleteLegacyJumpFileLocked(id); err != nil {
 			return err
@@ -343,8 +416,8 @@ func (db *Database) ensureJumpStoreLocked() error {
 	db.jumpIndexFile = indexFile
 	db.jumpDataEnd = info.Size()
 	db.jumpLegacyFiles = jumpLegacyFilesPresent(db.jumpDir)
-	if db.jumpNodes == nil {
-		db.jumpNodes = newJumpCache(defaultJumpCacheEntries)
+	if db.jumpNodes.Load() == nil {
+		db.jumpNodes.Store(newJumpCache(defaultJumpCacheEntries))
 	}
 	db.jumpStoreReady = true
 	return nil
@@ -363,7 +436,7 @@ func (db *Database) closeJumpStore() {
 		db.jumpIndexFile.Close()
 		db.jumpIndexFile = nil
 	}
-	db.jumpNodes = nil
+	db.jumpNodes.Store(nil)
 	db.jumpStoreReady = false
 }
 
