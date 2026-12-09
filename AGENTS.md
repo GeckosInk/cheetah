@@ -1889,7 +1889,11 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
 `.exe` rule as the Node launcher).
 
 - **It is a client, not part of the server binary,** and not published to PyPI from here: consumers
-  vendor the repository (usually as a git submodule) and put `binders/python` on `sys.path`.
+  vendor the repository (usually as a git submodule) and put `binders/python` on `sys.path`, or
+  install it with `pip install -e binders/python`. Its [`pyproject.toml`](binders/python/pyproject.toml)
+  states the licence as the SPDX expression `license = "MIT"` (setuptools ≥ 77): a
+  `license = { file = "../../LICENSE" }` table points outside the project directory, which current
+  setuptools refuses, so the install failed before it built anything.
 - **Differences from the Node binder that are deliberate, not omissions:** there is no pipelining
   and no FIFO queue, because a synchronous client that holds its lock across send+receive cannot
   interleave two responses in the first place; concurrency comes from one socket per thread. Binary
@@ -1900,14 +1904,14 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `BATCH` must explicitly send `continue_on_error=1` when using the binders' continue-by-default API;
   omission means stop-on-error to the server.
 - **Tests:** `python3 -m unittest discover -s tests -t .` from
-  [`binders/python/`](binders/python/) — 194 tests (180 passing + 14 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
+  [`binders/python/`](binders/python/) — 196 tests (181 passing + 15 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
   ([`tests/test_binary.py`](binders/python/tests/test_binary.py)), KV/graph/record/job
   and database-operation call shapes, and `CheetahDatabase` against an in-memory stand-in
   ([`tests/fakes.py`](binders/python/tests/fakes.py), which reproduces enough record-table semantics
   to be worth asserting against: append-only offsets, a drop that leaves a hole, a short row reading
   null, and a compaction that bumps a generation). `CHEETAH_INTEGRATION=1` additionally builds the
   server, boots it on a free port in a temporary data directory and round-trips against it
-  (14 tests, [`tests/test_integration.py`](binders/python/tests/test_integration.py), three of them
+  (15 tests, [`tests/test_integration.py`](binders/python/tests/test_integration.py), three of them
   driving the binder over a binary connection and proving a table's numeric profile is shared by
   every client). Not part of
   `go test ./src`. The stale-binary trap noted for the Node binder applies here too.
