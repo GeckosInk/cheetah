@@ -107,6 +107,17 @@ function buildNodeGet(id) {
     return buildKeyValueCommand('GRAPH_NODE_GET', { id });
 }
 
+/** Most ids one GRAPH_NODE_GET ids=… reads (graphNodeGetMaxIDs in src/graph.go). */
+const MAX_NODE_GET_IDS = 256;
+
+function buildNodeGetMany(ids) {
+    const list = ids.map((id) => String(id).trim());
+    for (const id of list) {
+        if (!id || /[\s,]/.test(id)) throw new CheetahError(`cheetah graph id must be a single token without commas: ${JSON.stringify(id)}`);
+    }
+    return buildKeyValueCommand('GRAPH_NODE_GET', { ids: list.join(',') });
+}
+
 function buildNodeDel({ id, cascade = false }) {
     return buildKeyValueCommand('GRAPH_NODE_DEL', { id, cascade: flag(cascade) });
 }
@@ -279,6 +290,24 @@ async function commandOrThrow(conn, line, what) {
 /** True when the server said "there is no such node/edge", not "I failed". */
 function isNotFound(response) {
     return Boolean(response && response.error && /not_found/.test(response.error));
+}
+
+/**
+ * Read many node records with one GRAPH_NODE_GET ids=… per 256 distinct ids.
+ * Resolves to a Map id → record in request order; ids never written are left out.
+ */
+async function getNodes(conn, ids) {
+    const unique = [...new Set(Array.from(ids, (id) => String(id).trim()))];
+    const found = new Map();
+    for (let start = 0; start < unique.length; start += MAX_NODE_GET_IDS) {
+        const chunk = unique.slice(start, start + MAX_NODE_GET_IDS);
+        const response = await commandOrThrow(conn, buildNodeGetMany(chunk), 'GRAPH_NODE_GET ids');
+        const payload = decodePayload(response.fields) || {};
+        for (const record of payload.nodes || []) found.set(record.id, record);
+    }
+    const ordered = new Map();
+    for (const id of unique) if (found.has(id)) ordered.set(id, found.get(id));
+    return ordered;
 }
 
 /** Upsert one node. Omitted fields keep whatever is stored. */
@@ -710,6 +739,7 @@ async function ambiguityResolve(conn, options) {
 }
 
 module.exports = {
+    MAX_NODE_GET_IDS,
     MAX_NODE_REFERENCES,
     MAX_RECALL_SEEDS,
     ambiguityGet,
@@ -728,6 +758,7 @@ module.exports = {
     buildNeighbors,
     buildNodeDel,
     buildNodeGet,
+    buildNodeGetMany,
     buildNodeSet,
     buildQuery,
     buildRecall,
@@ -741,6 +772,7 @@ module.exports = {
     fetchRecall,
     getEdge,
     getNode,
+    getNodes,
     neighborTypes,
     neighbors,
     neighborsAll,

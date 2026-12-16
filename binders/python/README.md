@@ -355,7 +355,7 @@ class ArticleStore(CheetahDatabase):
 Inherited: `connect`/`close`/`reset`, `conn`, `get_value`/`put_value`,
 `get_json`/`put_json`/`put_json_batched`, `delete_pair`, `scan`/`scan_all`/
 `scan_json`, `mutate_json`, `allocate_random_id`, `timestamp`, `pair_summary`/
-`namespace_summary`, and the graph surface (`set_node`, `get_node`,
+`namespace_summary`, and the graph surface (`set_node`, `get_node`, `get_nodes`,
 `set_edge_batch`, `degree`, `recall`, `recall_async`, `fetch_recall`, `await_recall`).
 
 Hooks for subclasses: `on_connect(conn)` and `clear_caches()`.

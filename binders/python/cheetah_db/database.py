@@ -296,6 +296,9 @@ class CheetahDatabase:
     def get_node(self, node_id: str) -> Any:
         return graph_ops.get_node(self.conn, node_id)
 
+    def get_nodes(self, node_ids: Iterable[str]) -> dict[str, Any]:
+        return graph_ops.get_nodes(self.conn, node_ids)
+
     def set_edge_batch(self, items: Sequence[Mapping[str, Any]], **options: Any) -> dict[str, int]:
         return graph_ops.edge_set_batch(self.conn, items, **options)
 

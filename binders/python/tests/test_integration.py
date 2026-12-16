@@ -81,6 +81,9 @@ class LiveServerTests(unittest.TestCase):
             self.conn, [{"from": "ctx:weather", "to": "term:rain"}], type="evokes", weight=1.0
         )
         self.assertEqual(graph.get_node(self.conn, "term:rain")["id"], "term:rain")
+        both = graph.get_nodes(self.conn, ["ctx:weather", "term:absent", "term:rain"])
+        self.assertEqual(list(both), ["ctx:weather", "term:rain"])
+        self.assertEqual(both["term:rain"]["props"], {"gloss": "water falling"})
         self.assertGreaterEqual(graph.degree(self.conn, "ctx:weather")["degree"], 1)
         result = graph.recall(self.conn, ["ctx:weather"], hops=1)
         self.assertTrue(any(a["id"] == "term:rain" for a in result["associations"]))

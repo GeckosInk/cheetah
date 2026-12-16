@@ -182,6 +182,21 @@ test('setEdgeBatch sends one batch when no chunk size is given', async () => {
     assert.equal(conn.lines.length, 1);
 });
 
+test('getNodes reads many records with one command per 256 ids', async () => {
+    const conn = fakeConn((line) => {
+        const ids = fieldOf(line, 'ids').split(',');
+        const nodes = ids.filter((id) => id !== 'absent').map((id) => ({ id, labels: ['x'] }));
+        return `SUCCESS,count=${nodes.length},missing=${ids.length - nodes.length},payload=${payloadOf({ nodes, missing: [] })}`;
+    });
+    const found = await graph.getNodes(conn, ['b', 'absent', 'a', 'b']);
+    assert.deepEqual([...found.keys()], ['b', 'a']);
+    assert.equal(conn.lines[0], 'GRAPH_NODE_GET ids=b,absent,a');
+    const many = Array.from({ length: graph.MAX_NODE_GET_IDS + 1 }, (_, index) => `m${index}`);
+    await graph.getNodes(conn, many);
+    assert.equal(conn.lines.length, 3);
+    await assert.rejects(() => graph.getNodes(conn, ['a,b']), /single token/);
+});
+
 test('a missing node is an answer, not a fault', async () => {
     const conn = fakeConn(() => 'ERROR,node_not_found');
     assert.equal(await graph.getNode(conn, 'absent'), null);

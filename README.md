@@ -790,6 +790,7 @@ Four of these read the *same* adjacency index — `GRAPH_NEIGHBORS`, `GRAPH_DEGR
 | Command | What it means |
 | --- | --- |
 | `GRAPH_NODE_GET id=<id>` | One node record. `ERROR,node_not_found` is an answer — "nothing recorded" — not a failure. |
+| `GRAPH_NODE_GET ids=<id>,<id>,…` | **Many node records in one round trip** (at most 256 distinct ids). Hydrates a neighbour list without one command per node; absent ids are listed, not an error. |
 | `GRAPH_EDGE_GET from= to= [type=] [directed=]` | One edge record, addressed by its identifying tuple. |
 | `GRAPH_NEIGHBORS id= [direction=out\|in\|both] [type=] [limit=] [cursor=]` | **A page of edge records** around a node. The plain adjacency read, cursor-resumable. |
 | `GRAPH_DEGREE id= [direction=] [type=] [weighted=1]` | **How many** (and how heavy), as a number. No records are read — the cheapest "how much do I know about X?". |
@@ -1513,6 +1514,7 @@ node that does not exist yet (disable with `autocreate=0`).
 | Command | Returns |
 | --- | --- |
 | `GRAPH_NODE_GET id=<id>` | `payload=` the node record (or `ERROR,node_not_found`). |
+| `GRAPH_NODE_GET ids=<id>,<id>,…` | `count` (records found), `missing`, and `payload=` `{"nodes":[records in request order, repeats once],"missing":[ids]}`; more than 256 distinct ids → `ERROR,graph_node_get_too_many_ids,max=256`. |
 | `GRAPH_EDGE_GET from=<id> to=<id> [type=<t>] [directed=0\|1]` | `payload=` the edge record (or `ERROR,edge_not_found`). |
 | `GRAPH_NEIGHBORS id=<id> [direction=out\|in\|both] [type=<t\|*>] [limit=<n>] [cursor=<tok>]` | `count`, `next_cursor`, and `payload=` an array of edge records. |
 | `GRAPH_DEGREE id=<id> [direction=out\|in\|both] [type=<t\|*>] [weighted=0\|1]` | `degree` (plus `weighted_degree` when `weighted=1`). |

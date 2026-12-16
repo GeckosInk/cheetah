@@ -38,6 +38,21 @@ class EncodingTests(unittest.TestCase):
     def test_missing_node_reads_as_none_not_as_a_failure(self) -> None:
         self.assertIsNone(graph.get_node(self.conn, "n:absent"))
 
+    def test_get_nodes_reads_many_records_in_one_command_per_chunk(self) -> None:
+        graph.set_node(self.conn, "n:1", labels=["a"])
+        graph.set_node(self.conn, "n:2", labels=["b"])
+        sent = len(self.conn.commands)
+        found = graph.get_nodes(self.conn, ["n:2", "n:absent", "n:1", "n:2"])
+        self.assertEqual(list(found), ["n:2", "n:1"])
+        self.assertEqual(found["n:1"]["labels"], ["a"])
+        self.assertEqual(self.conn.commands[sent:], ["GRAPH_NODE_GET ids=n:2,n:absent,n:1"])
+        many = [f"m:{index}" for index in range(graph.MAX_NODE_GET_IDS + 1)]
+        sent = len(self.conn.commands)
+        self.assertEqual(graph.get_nodes(self.conn, many), {})
+        self.assertEqual(len(self.conn.commands) - sent, 2)
+        with self.assertRaises(CheetahError):
+            graph.get_nodes(self.conn, ["a,b"])
+
     def test_references_can_be_cleared_explicitly(self) -> None:
         graph.set_node(self.conn, "n:1", references=[{"id": "s1", "text": "A sentence."}])
         self.assertEqual(len(self.conn.server.nodes["n:1"]["references"]), 1)

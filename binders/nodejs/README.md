@@ -36,7 +36,7 @@ Each is usable on its own; higher ones are conveniences over lower ones.
 | `binary` | The byte-wise transport: frames, value type tags, `BinarySession`, `encodeCommandLine`/`decodeResponse`, `encodeRequest` for explicitly typed arguments. |
 | `alias` | `ALIAS` — what a client cannot derive on its own: `listCommands`, `listArgumentKeys`, `resolveCommand`, `describeTypes`, `tableProfile`, `listProfiles`, `aliasDigest`, `loadSession`. |
 | `kv` | The two-step write and its reads: `putValue`/`getValue`, `putJson`/`getJson`, `putJsonBatch`, `insert`, `editAbsoluteKey`, `readAbsoluteKey`, `pairSet` (with `hidden`), `deletePair`, `deleteValue`, `purgePrefix`, `pairSummary`, `scanPage`/`scanPrefix`/`scanAll`. |
-| `graph` | Nodes and edges: `setNode` (labels, props, `references`), `getNode`, `deleteNode`, `setEdge`, `getEdge`, `deleteEdge`, `setEdgeBatch`. Adjacency: `neighbors`, `neighborsAll`, `neighborTypes`, `degree`. Queries: `query`, `recall`, `recallBatched`, `recallAsync`, `fetchRecall`, `awaitRecall`, `similar`, `termIndex` (including `weighted`/`tokens`/`trigrams` stats). Recall results expose base `decay`, adaptive `cacheDecay`, `decayRelations`, and `decayProfile`. Plus a pure `build*` for each command, for callers assembling their own batch. |
+| `graph` | Nodes and edges: `setNode` (labels, props, `references`), `getNode`, `getNodes` (one `GRAPH_NODE_GET ids=…` per 256 ids), `deleteNode`, `setEdge`, `getEdge`, `deleteEdge`, `setEdgeBatch`. Adjacency: `neighbors`, `neighborsAll`, `neighborTypes`, `degree`. Queries: `query`, `recall`, `recallBatched`, `recallAsync`, `fetchRecall`, `awaitRecall`, `similar`, `termIndex` (including `weighted`/`tokens`/`trigrams` stats). Recall results expose base `decay`, adaptive `cacheDecay`, `decayRelations`, and `decayProfile`. Plus a pure `build*` for each command, for callers assembling their own batch. |
 | `records` | Multi-field tables: `define`, `alter`, `compact`, `schema`, `tables`, `setRow`, `getRow`, `scanPage`/`scanRows`/`scanAll`, `deleteRow`, `dropTable`, plus `fieldSpec` and a pure `build*` for each command. |
 | `jobs` | Detached commands over the `JOB` envelope: `submit`, `status`, `fetch`, `results`, `awaitJob`, `supportsJobApi`. |
 | `batch` | `BATCH` — one command, N argument sets, one round trip: `buildBatch`, `runBatch`, `runBatchChunked`, `runBatchAsync`, `batch`, `parseBatchResponse`, plus `CommandBatcher`, the coalescer `CheetahClient` runs by itself. |
@@ -356,7 +356,7 @@ class ArticleStore extends CheetahDatabase {
 Inherited: `connect`/`close`/`reset`, `withConnection`, `getValue`/`putValue`,
 `getJson`/`putJson`/`putJsonBatched`, `deletePair`, `scan`/`scanAll`/`scanJson`,
 `mutateJson`, `allocateRandomId`, `timestamp`, `pairSummary`/`namespaceSummary`,
-and the graph surface (`setNode`, `getNode`, `setEdgeBatch`, `degree`, `recall`,
+and the graph surface (`setNode`, `getNode`, `getNodes`, `setEdgeBatch`, `degree`, `recall`,
 `recallAsync`, `fetchRecall`, `awaitRecall`).
 
 Hooks for subclasses: `onConnect(conn)` and `clearCaches()`.

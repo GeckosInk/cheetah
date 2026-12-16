@@ -442,6 +442,55 @@ func TestGraphReducersDegreeTriangleAndPageRankSeed(t *testing.T) {
 	}
 }
 
+func TestGraphNodeGetBatch(t *testing.T) {
+	dir := t.TempDir()
+	cfg := defaultConfig()
+	cfg.DataDir = filepath.Join(dir, "data")
+	engine, err := NewEngine(&cfg, nil)
+	if err != nil {
+		t.Fatalf("failed to create engine: %v", err)
+	}
+	t.Cleanup(func() {
+		engine.Close()
+	})
+	db, err := engine.GetDatabase(cfg.DefaultDatabase)
+	if err != nil {
+		t.Fatalf("failed to open database: %v", err)
+	}
+
+	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=alice labels=person", "SUCCESS")
+	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=bob labels=person", "SUCCESS")
+
+	resp := assertCommandPrefix(t, db, "GRAPH_NODE_GET ids=bob,ghost,alice,bob", "SUCCESS,count=2,missing=1,")
+	var batch struct {
+		Nodes   []GraphNodeRecord `json:"nodes"`
+		Missing []string          `json:"missing"`
+	}
+	decodePayloadField(t, resp, &batch)
+	if len(batch.Nodes) != 2 || batch.Nodes[0].ID != "bob" || batch.Nodes[1].ID != "alice" {
+		t.Fatalf("nodes must follow the request order once each: %+v", batch.Nodes)
+	}
+	if len(batch.Nodes[1].Labels) != 1 || batch.Nodes[1].Labels[0] != "person" {
+		t.Fatalf("batch records must be the full node records: %+v", batch.Nodes[1])
+	}
+	if len(batch.Missing) != 1 || batch.Missing[0] != "ghost" {
+		t.Fatalf("unexpected missing list: %+v", batch.Missing)
+	}
+
+	resp = assertCommandPrefix(t, db, "GRAPH_NODE_GET ids=ghost", "SUCCESS,count=0,missing=1,")
+	decodePayloadField(t, resp, &batch)
+	if len(batch.Nodes) != 0 {
+		t.Fatalf("expected no nodes, got %+v", batch.Nodes)
+	}
+	assertCommandPrefix(t, db, "GRAPH_NODE_GET ids=,", "ERROR,graph_node_get_requires_id")
+
+	many := make([]string, graphNodeGetMaxIDs+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("n%d", i)
+	}
+	assertCommandPrefix(t, db, "GRAPH_NODE_GET ids="+strings.Join(many, ","), "ERROR,graph_node_get_too_many_ids")
+}
+
 func assertCommandPrefix(t *testing.T, db *Database, cmd string, prefix string) string {
 	t.Helper()
 	resp, err := db.ExecuteCommand(cmd)

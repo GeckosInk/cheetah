@@ -54,6 +54,7 @@ __all__ = [
     "fetch_recall",
     "get_edge",
     "get_node",
+    "get_nodes",
     "neighbor_types",
     "neighbors",
     "normalize_id",
@@ -74,6 +75,8 @@ MAX_RECALL_HOPS = 6
 MAX_RECALL_BRANCH = 1024
 MAX_RECALL_BUDGET = 262144
 MAX_RECALL_REFERENCES = 256
+#: Most ids one ``GRAPH_NODE_GET ids=…`` reads (``graphNodeGetMaxIDs`` in ``src/graph.go``).
+MAX_NODE_GET_IDS = 256
 
 
 def normalize_id(value: Any) -> str:
@@ -146,6 +149,24 @@ def get_node(conn: Any, node_id: str) -> Any:
     if response.error and "not_found" in response.error:
         return None
     raise CheetahError(f"cheetah GRAPH_NODE_GET {node_id} failed: {response.reason}", response=response)
+
+
+def get_nodes(conn: Any, node_ids: Iterable[str]) -> dict[str, Any]:
+    """Node records by id for every id that was ever written; absent ids are left out.
+
+    One ``GRAPH_NODE_GET ids=…`` per :data:`MAX_NODE_GET_IDS` distinct ids, so
+    hydrating a neighbour list costs one round trip instead of one per node.
+    The result keeps the order of first appearance in ``node_ids``.
+    """
+    ids = list(dict.fromkeys(normalize_id(node_id) for node_id in node_ids))
+    found: dict[str, Any] = {}
+    for start in range(0, len(ids), MAX_NODE_GET_IDS):
+        chunk = ids[start : start + MAX_NODE_GET_IDS]
+        response = _send(conn, "GRAPH_NODE_GET", {"ids": ",".join(chunk)}, "GRAPH_NODE_GET ids")
+        payload = response.payload() or {}
+        for record in payload.get("nodes") or ():
+            found[record["id"]] = record
+    return {node_id: found[node_id] for node_id in ids if node_id in found}
 
 
 def delete_node(conn: Any, node_id: str, *, cascade: bool = False) -> bool:

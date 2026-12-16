@@ -358,6 +358,10 @@ class CheetahDatabase {
         return graph.getNode(this.pool, id);
     }
 
+    getNodes(ids) {
+        return graph.getNodes(this.pool, ids);
+    }
+
     setEdgeBatch(items, options) {
         return graph.setEdgeBatch(this.pool, items, options);
     }

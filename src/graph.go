@@ -244,8 +244,15 @@ func (db *Database) handleGraphNodeSet(args string) (string, error) {
 	return fmt.Sprintf("SUCCESS,node_set,id=%s", id), nil
 }
 
+// graphNodeGetMaxIDs limita i nodi letti da un solo GRAPH_NODE_GET ids=… (una
+// risposta su una riga: ogni record viene idratato e codificato in memoria).
+const graphNodeGetMaxIDs = 256
+
 func (db *Database) handleGraphNodeGet(args string) (string, error) {
 	params := parseKeyValueArgs(args)
+	if raw, ok := params["ids"]; ok {
+		return db.handleGraphNodeGetBatch(raw)
+	}
 	id := graphNormalizeID(params["id"])
 	if id == "" {
 		return "ERROR,graph_node_get_requires_id", nil
@@ -262,6 +269,50 @@ func (db *Database) handleGraphNodeGet(args string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("SUCCESS,id=%s,payload=%s", id, payload), nil
+}
+
+// handleGraphNodeGetBatch legge più nodi con un solo comando:
+// GRAPH_NODE_GET ids=a,b,c → SUCCESS,count=<trovati>,missing=<assenti>,payload={"nodes":[…],"missing":[…]}.
+// I nodi seguono l'ordine della richiesta; gli id ripetuti si leggono una volta sola.
+// Un id assente non è un errore (come node_not_found per il singolo nodo).
+func (db *Database) handleGraphNodeGetBatch(raw string) (string, error) {
+	ids := make([]string, 0, 16)
+	seen := make(map[string]struct{}, 16)
+	for _, part := range strings.Split(raw, ",") {
+		id := graphNormalizeID(part)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return "ERROR,graph_node_get_requires_id", nil
+	}
+	if len(ids) > graphNodeGetMaxIDs {
+		return fmt.Sprintf("ERROR,graph_node_get_too_many_ids,max=%d", graphNodeGetMaxIDs), nil
+	}
+	nodes := make([]GraphNodeRecord, 0, len(ids))
+	missing := make([]string, 0)
+	for _, id := range ids {
+		record, found, err := db.graphGetNode(id)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			missing = append(missing, id)
+			continue
+		}
+		nodes = append(nodes, record)
+	}
+	payload, err := graphEncodeJSON(map[string]interface{}{"nodes": nodes, "missing": missing})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("SUCCESS,count=%d,missing=%d,payload=%s", len(nodes), len(missing), payload), nil
 }
 
 func (db *Database) handleGraphEdgeSet(args string) (string, error) {

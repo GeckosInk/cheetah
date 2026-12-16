@@ -174,6 +174,8 @@ test('cheetah binder round-trip', { skip: ENABLED ? false : 'set CHEETAH_INTEGRA
         assert.equal((await graph.degree(pool, { id: 'wnever', type: 'mention' })).degree, 0);
         assert.equal((await graph.getNode(pool, 'mdoc1')).props.title, 'a doc');
         assert.equal(await graph.getNode(pool, 'mabsent'), null);
+        const both = await graph.getNodes(pool, ['mdoc1', 'mabsent', 'mdoc2']);
+        assert.deepEqual([...both.keys()], ['mdoc1', 'mdoc2']);
 
         const hits = await graph.recallBatched(pool, {
             seeds: ['wapple', 'wpear'],

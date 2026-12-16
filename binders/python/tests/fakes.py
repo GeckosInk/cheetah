@@ -325,6 +325,13 @@ class FakeCheetahServer:
 
     def _do_graph_node_get(self, rest: str) -> str:
         fields = _kv_args(rest)
+        if "ids" in fields:
+            ids = list(dict.fromkeys(i for i in fields["ids"].split(",") if i))
+            nodes = [self.nodes[i] for i in ids if i in self.nodes]
+            missing = [i for i in ids if i not in self.nodes]
+            body = json.dumps({"nodes": nodes, "missing": missing}).encode("utf-8")
+            payload = base64.b64encode(body).decode("ascii")
+            return f"SUCCESS,count={len(nodes)},missing={len(missing)},payload={payload}"
         node = self.nodes.get(fields.get("id", ""))
         if node is None:
             return "ERROR,node_not_found"

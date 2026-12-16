@@ -1087,12 +1087,14 @@ Property-graph storage and the multihop `GRAPH_QUERY` traversal over four reserv
 plus a property index.
 
 - **Key symbols:** namespace prefix constants (`graphNodePrefix … graphEdgeIndexPrefix`), records
-  `GraphNodeRecord`/`GraphReferenceSentence`/`GraphEdgeRecord`; command handlers `handleGraphNodeSet/Get/Del`,
+  `GraphNodeRecord`/`GraphReferenceSentence`/`GraphEdgeRecord`; command handlers `handleGraphNodeSet/Get/Del`
+  (`GRAPH_NODE_GET ids=a,b,…` → `handleGraphNodeGetBatch`: up to `graphNodeGetMaxIDs` = 256 distinct ids
+  per call, records in request order plus the `missing` ids),
   `handleGraphEdgeSet`, `handleGraphEdgeSetBatch`, `handleGraphNeighbors`, `handleGraphDegree`,
   `handleGraphNeighborTypes`, `handleGraphQuery`; query plan `graphQueryPlan`,
   `executeGraphQueryMultiHop` (bounded HOPS + BRANCH_LIMIT + COST_LIMIT + BUDGET),
   and property-index maintenance. The single-hop relational engine lives in `graph_query*.go`.
-- **Tests:** [`graph_test.go`](src/graph_test.go) — lifecycle, parser rules, batch upsert, multi-hop
+- **Tests:** [`graph_test.go`](src/graph_test.go) — lifecycle, batched node reads, parser rules, batch upsert, multi-hop
   bounds/cost, reverse single hop, filtered cursor pagination on both strides, property secondary index.
 - **Common mistakes:** the left node of a `MATCH` must be ID-anchored; wildcard-left queries are
   intentionally rejected to keep execution index-backed. Reverse queries keep that anchor on the left
@@ -1904,7 +1906,7 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `BATCH` must explicitly send `continue_on_error=1` when using the binders' continue-by-default API;
   omission means stop-on-error to the server.
 - **Tests:** `python3 -m unittest discover -s tests -t .` from
-  [`binders/python/`](binders/python/) — 196 tests (181 passing + 15 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
+  [`binders/python/`](binders/python/) — 197 tests (182 passing + 15 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
   ([`tests/test_binary.py`](binders/python/tests/test_binary.py)), KV/graph/record/job
   and database-operation call shapes, and `CheetahDatabase` against an in-memory stand-in
   ([`tests/fakes.py`](binders/python/tests/fakes.py), which reproduces enough record-table semantics
@@ -2576,6 +2578,7 @@ seen in old docs are **client-side**; the server does not read them.
 | Throughput / concurrency under load | [`TestCheetahDBBenchmark`](src/benchmark_test.go) (gated by `CHEETAHDB_BENCH=1`) |
 | Per-command latency/allocations and parallel read scaling | [`BenchmarkCommandMix`, `BenchmarkCommandMixParallel`](src/command_perf_bench_test.go) (`-bench`) |
 | Graph edge lifecycle + query | [`TestGraphEdgeLifecycleAndQuery`](src/graph_test.go) |
+| Batched node reads (`GRAPH_NODE_GET ids=`: order, repeats, missing ids, 256-id cap) | [`TestGraphNodeGetBatch`](src/graph_test.go) |
 | `GRAPH_QUERY` parser rules | [`TestParseGraphQueryRules`](src/graph_test.go), [`TestGraphQueryRelationalParserRejectsUnboundedOrMalformedPlans`](src/graph_query_test.go) |
 | SQL-like WHERE, JOIN, INCLUDE/EXCLUDE, projection, streamed GROUP BY and bounds | [`graph_query_test.go`](src/graph_query_test.go) |
 | GrailQA query primitives: @field comparison, joined continuation/completion, aliases, global DISTINCT, exact count/extrema and state bounds | [`graph_query_conversion_test.go`](src/graph_query_conversion_test.go) |
