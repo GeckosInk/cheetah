@@ -84,6 +84,41 @@ class ClientTests(unittest.TestCase):
         client._sock = FlakySocket()  # type: ignore[assignment]
         self.assertEqual(client._readline(), "SUCCESS")
 
+    def _reading_from(self, chunks: list[bytes]) -> tuple[CheetahClient, list[int]]:
+        """A client whose socket hands out ``chunks``, and the sizes it asked for."""
+        asked: list[int] = []
+
+        class ChunkSocket:
+            def recv(self, size: int) -> bytes:
+                asked.append(size)
+                return chunks.pop(0) if chunks else b""
+
+            def close(self) -> None:
+                pass
+
+        client = self.client()
+        client._sock = ChunkSocket()  # type: ignore[assignment]
+        return client, asked
+
+    def test_readline_reads_in_blocks_not_bytes(self) -> None:
+        payload = "SUCCESS," + "x" * 200_000
+        raw = payload.encode() + b"\r\n"
+        client, asked = self._reading_from([raw[i : i + 65536] for i in range(0, len(raw), 65536)])
+        self.assertEqual(client._readline(), payload)
+        self.assertEqual(len(asked), 4)
+
+    def test_readline_joins_split_lines_and_keeps_the_rest(self) -> None:
+        # A multi-byte character and the line end both fall across block borders.
+        client, _ = self._reading_from([b"SUCCESS,\xc3", b"\xa9\r", b"\nSUC", b"CESS,2\n"])
+        self.assertEqual(client._readline(), "SUCCESS,\u00e9")
+        self.assertEqual(client._readline(), "SUCCESS,2")
+
+    def test_a_closed_connection_drops_the_partial_line(self) -> None:
+        client, _ = self._reading_from([b"SUCCESS,half"])
+        self.assertIsNone(client._readline())
+        self.assertFalse(client.healthy())
+        self.assertTrue(client.execute("PAIR_SET", "a:1", 5).ok)
+
     def test_or_raise_turns_an_error_line_into_an_exception(self) -> None:
         client = self.client()
         with self.assertRaises(CheetahError):

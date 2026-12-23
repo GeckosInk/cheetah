@@ -127,6 +127,8 @@ class CheetahClient:
         )
         self.binary: BinarySession | None = None
         self._binary_buffer = b""
+        # Text mode: bytes received after the last complete response line.
+        self._line_buffer = bytearray()
         self.auto_batch = (
             auto_batch
             if isinstance(auto_batch, AutoBatchPolicy)
@@ -531,13 +533,20 @@ class CheetahClient:
         return True
 
     def _readline(self) -> str | None:
+        """One response line, read in blocks.
+
+        A large ``GRAPH_RECALL`` answers hundreds of kilobytes on one line, so a
+        system call per byte costs far more than the command itself.
+        """
         if not self._sock:
             return None
-        chunks: list[bytes] = []
+        buffer = self._line_buffer
+        searched = 0
         idle_deadline = time.monotonic() + self._readline_idle_grace
-        while True:
+        while (end := buffer.find(b"\n", searched)) < 0:
+            searched = len(buffer)
             try:
-                data = self._sock.recv(1)
+                data = self._sock.recv(65536)
             except socket.timeout:
                 if time.monotonic() >= idle_deadline:
                     logger.warning(
@@ -549,12 +558,11 @@ class CheetahClient:
             if not data:
                 self._close_socket()
                 return None
-            if data == b"\n":
-                break
-            if data != b"\r":
-                chunks.append(data)
+            buffer += data
             idle_deadline = time.monotonic() + self._readline_idle_grace
-        return b"".join(chunks).decode("utf-8", "replace")
+        line = bytes(buffer[:end])
+        del buffer[: end + 1]
+        return line.replace(b"\r", b"").decode("utf-8", "replace")
 
     def _close_socket(self) -> None:
         if self._sock:
@@ -568,6 +576,7 @@ class CheetahClient:
         # reconnection re-handshakes, and the index it gets back may differ.
         self.binary = None
         self._binary_buffer = b""
+        self._line_buffer.clear()
 
     def _build_host_candidates(self, host: str) -> list[str]:
         return candidate_hosts(host)
