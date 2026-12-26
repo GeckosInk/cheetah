@@ -83,7 +83,7 @@ holds documentation, `config.example.ini`, `build.sh`, and the two standalone bu
   hidden secondary indexes over their typed values.
 - `src/server.go` accepts newline-delimited commands (`INSERT`, `READ`, `PAIR_SCAN`, `PAIR_REDUCE`, …)
   over TCP so external adapters can talk to the engine without embedding Go code. `DB_CONFIG`,
-  `DB_CREATE` and `DB_LIST` are answered one level up, by `engineControlCommand` in `src/engine.go`, because they
+  `DB_CREATE`, `DB_LIST`, `DB_EXPORT` and `DB_IMPORT` are answered one level up, by `engineControlCommand` in `src/engine.go`, because they
   address the registry of databases rather than one database.
 
 ## Heavy Statistical Workloads
@@ -129,6 +129,7 @@ CHEETAH_HEADLESS=1 ./cheetah-server
 Environment variables:
 
 - `CHEETAH_DATA_DIR` — root directory for database folders (defaults to `cheetah_data`).
+- `CHEETAH_EXPORT_DIR` — where `DB_EXPORT` writes and `DB_IMPORT` reads (defaults to `<data_dir>_exports`).
 - `CHEETAH_PAYLOAD_CACHE_ENTRIES` / `_MB` / `_BYTES` — cache tuning knobs.
 - `CHEETAH_PACKED_PAIR_NODES` — store many trie nodes per file in newly created databases (default on).
 - `CHEETAH_PAIR_NODE_CACHE_MB` — memory for decoded trie nodes, per database (default 64).
@@ -141,7 +142,7 @@ Environment variables:
 Prefer declarative settings? Copy `config.example.ini` to `config.ini` (or point
 `CHEETAH_CONFIG_PATH` at a custom file) and edit:
 
-- `[server]` covers `listen_addr`, `data_dir`, `default_database`, and the process-wide
+- `[server]` covers `listen_addr`, `data_dir`, `export_dir`, `default_database`, and the process-wide
   `graph_cache_global_capacity`.
 - `[database]` sets `pair_index_bytes` (1 or 2), `adaptive_pair_index` (default `true`),
   `packed_pair_nodes` (default `true`), `sharded_key_slots` (default `false`) and `key_slot_bits` (default 12), plus
@@ -161,7 +162,9 @@ Pair geometry is recorded in `pairs/format.dat`; key-slot geometry is recorded i
 `main_keys.format.dat`. The markers pin these creation-time choices so editing `config.ini` never
 reinterprets existing on-disk data. A key-slot mismatch is refused on open; use
 `RESET_DB <name> [pair_bytes=…] [adaptive_pair_index=…] [packed_pair_nodes=…] [sharded_key_slots=…] [key_slot_bits=…]`
-to rebuild with new settings. A `pairs/` directory written before its format marker existed is refused at open with
+to rebuild empty with new settings. Two ways keep the data: `PAIR_PACK` moves a database to shared node
+files in place, and `DB_EXPORT` followed by `DB_IMPORT` can change the stride as well (not the key slots).
+A `pairs/` directory written before its format marker existed is refused at open with
 `incompatible_pair_format_rebuild_required`; rebuild it and re-ingest.
 
 The binary prints `[cheetah_data/default]>` when ready. Use `DATABASE <name>` (CLI) to switch between
@@ -247,7 +250,7 @@ them, so nothing below replaces anything you already use.
 | `DEL records table=<t> drop=1` | — | the whole record table: every row, every generation, and the schema |
 | `RECORD define \| alter \| compact \| schema \| tables \| set \| get \| scan \| select \| index` | — | multi-field tables, field predicates and opt-in indexes; see [Record tables](#record-tables--one-thing-many-fields) |
 | `ALIAS list \| get \| keys \| types \| profile \| digest` | — | the protocol describing itself: the numeric index of every command, and a table's numeric widths. See [Byte-wise protocol](#byte-wise-binary-protocol) |
-| `JOB submit <command>` · `JOB submit command=<base64>` | `PAIR_REDUCE_ASYNC`, `PREDICT_INHERIT_ASYNC`, `GRAPH_RECALL_ASYNC` | answers `job=<id>`; only commands registered as bounded are accepted (today `PAIR_REDUCE`, `PREDICT_INHERIT_BATCH`, `BATCH`, `GRAPH_RECALL`), anything else is `ERROR,command_not_submittable` |
+| `JOB submit <command>` · `JOB submit command=<base64>` | `PAIR_REDUCE_ASYNC`, `PREDICT_INHERIT_ASYNC`, `GRAPH_RECALL_ASYNC` | answers `job=<id>`; only commands registered as bounded are accepted (today `PAIR_REDUCE`, `PREDICT_INHERIT_BATCH`, `BATCH`, `GRAPH_RECALL`, `PAIR_PACK`, `DB_EXPORT`, `DB_IMPORT`), anything else is `ERROR,command_not_submittable` |
 | `JOB status id=<job>` | `PAIR_REDUCE_STATUS`, `PREDICT_INHERIT_STATUS`, `GRAPH_RECALL_STATUS` | retrieves a job by its returned id and reports `state=`, `progress=`, `completed=`/`total=`, plus the family's own counters; `available=` appears only for a job that produces results per item |
 | `JOB fetch id=<job>` | `PAIR_REDUCE_FETCH`, `PREDICT_INHERIT_FETCH`, `GRAPH_RECALL_FETCH` | retrieves the submitted command's response under `job=<id>` when completed, `PENDING,…` while running, and consumes the job |
 | `JOB results id=<job> [from=<n>] [limit=<n>]` | — | the results produced **so far**, without consuming the job: `from=`/`count=`/`next=`/`available=` plus `payload=<base64 json[]>`. Feed `next` back as `from` to page through a long `BATCH` while it runs. Page cap 1 000 |
@@ -481,7 +484,7 @@ name  layer   PAIR_SET / PAIR_GET / PAIR_DEL …   byte prefixes in a trie → n
   └─ association cache    GRAPH_CACHE — what recall learned, under the reserved \x07 prefix
 side tables   PREDICT_*                          prediction_<name>.table files, not the trie
 control       DATABASE / RESET_DB / DB_CONFIG / DB_CREATE / DB_LIST · CLUSTER_* / FORK_ASSIGN
-              SYSTEM_STATS / LOG_FLUSH / FILE_CHECKPOINT
+              DB_EXPORT / DB_IMPORT / PAIR_PACK · SYSTEM_STATS / LOG_FLUSH / FILE_CHECKPOINT
 ```
 
 A value and a name are independent on purpose: `INSERT` returns a key, `PAIR_SET` binds a name to
@@ -492,8 +495,8 @@ why four different commands delete four different things.
 
 Handled in the front-ends ([`src/main.go`](src/main.go), [`src/server.go`](src/server.go)) rather
 than in the dispatcher, for two different reasons: `DATABASE`/`RESET_DB`/`EXIT` mutate per-connection
-state, while `DB_CONFIG`/`DB_CREATE`/`DB_LIST` address the *engine* — the registry of databases — which a single
-`Database` handle knows nothing about. The latter three are implemented once in
+state, while `DB_CONFIG`/`DB_CREATE`/`DB_LIST`/`DB_EXPORT`/`DB_IMPORT` address the *engine* — the registry of
+databases — which a single `Database` handle knows nothing about. The latter five are implemented once in
 [`src/engine.go`](src/engine.go) (`engineControlCommand`) and called from both front-ends, so CLI and
 TCP cannot drift.
 
@@ -502,8 +505,10 @@ TCP cannot drift.
 | `DB_CONFIG <name> [key=value …]` | Persist settings for an existing database. Payload-cache and graph-cache fields apply immediately when it is loaded; an unloaded database reports them in `on_open=`. `applied=`, `on_open=`, `reopen=` and `reset=` are semicolon-separated action lists (`-` when empty). Trie and key-slot geometry are recorded under `reset=` because their format markers remain authoritative until `RESET_DB`. With no settings, this is a non-mutating settings read. |
 | `DB_CREATE <name> [key=value …]` | **Create a new database with settings of its own**, without pointing the connection at it. The `key=value` tokens override, *for this database only*, the `[database]` section the server was started with; they are written to `cheetah_data/<name>/settings.ini` and re-read at every open, so they outlive the process. Refuses an existing name (`ERROR,database_exists:<name>`) — that refusal is the difference from `DATABASE`, which opens-or-creates and would silently adopt a populated directory. Answers with the settings the database was actually created with. |
 | `DB_LIST` | Every database directory under `data_dir`, with the settings each one would open with and whether it carries its own `settings.ini` (`ad_hoc_settings`). Reads the disk, not the registry: a database never opened in this process is still listed. Records travel in `payload=<base64 json>`. |
+| `DB_EXPORT <name> [file=<file>] [overwrite=1]` | Write the whole database into one compact, checksummed file. See [One-file export and import](#one-file-export-and-import). |
+| `DB_IMPORT <name> [file=<file>] [replace=1] [key=value …]` | Rebuild a database from such a file, under a free name or, with `replace=1`, in place of the one that holds it. |
 | `DATABASE <name> [key=value …]` | Point **this connection** at another logical database (`cheetah_data/<name>`), creating it on first use. Overrides are remembered for that name and persisted next to its data exactly as with `DB_CREATE`. Accepted fields cover trie geometry, payload-cache budgets and the `graph_cache_*` profile. Trie geometry only bites when the directory is created; use `DB_CONFIG` for later live cache tuning. |
-| `RESET_DB [name] [key=value …]` | Close the database, delete `cheetah_data/<name>` on disk, reopen it empty. The only way to adopt new trie or key-slot geometry. Omitting the name resets whichever database the connection currently holds. |
+| `RESET_DB [name] [key=value …]` | Close the database, delete `cheetah_data/<name>` on disk, reopen it empty. The only way to adopt new key-slot geometry; for a new trie geometry, exporting and importing keeps the data. Omitting the name resets whichever database the connection currently holds. |
 | `EXIT` | CLI only: leave the interactive loop. A TCP client just closes the socket. |
 
 A database name is a single path component: letters, digits, `_`, `-` and `.`, at most 64 characters.
@@ -533,6 +538,41 @@ SUCCESS,database_changed_to_notes
 SUCCESS,database_reset_to_notes
 # the overrides were recorded on the name, so the rebuilt directory is the one that adopts them
 ```
+
+### One-file export and import
+
+`DB_EXPORT` writes the *content* of a database, not its files: the values under their absolute keys, the
+pair names, and the small side files (settings, record schemas, prediction tables, numeric profiles).
+`DB_IMPORT` rebuilds a database from it, writing each trie node once. The copy therefore starts without
+the dead space the original collected. Every absolute key stays the same, so keys a client stored outside
+the server remain valid.
+
+```text
+[cheetah_data/default]> DB_EXPORT notes
+SUCCESS,database_exported=notes,file=notes.cheetah,bytes=6014370,pairs=229050,values=224054,payload_bytes=…,write_pause_ms=367,elapsed_ms=…
+[cheetah_data/default]> DB_IMPORT notes_wide file=notes.cheetah pair_bytes=2
+SUCCESS,database_imported=notes_wide,file=notes.cheetah,source=notes,pairs=229050,values=224054,payload_bytes=…,elapsed_ms=…
+[cheetah_data/default]> JOB submit DB_EXPORT notes file=nightly overwrite=1
+SUCCESS,job=db_export_1,kind=db_export,command=DB_EXPORT,state=queued,total=0
+```
+
+- **Where the file is.** On the server, in `export_dir`. `file=` is a plain name (default
+  `<name>.cheetah`); a path is refused. An existing file needs `overwrite=1`. To move a database to another
+  machine, copy that one file into the other server's `export_dir`.
+- **One instant.** Writes to the database wait while the export reads it; `write_pause_ms` says how long.
+  Reads go on. On a large database use the `JOB` form, so that no client times out waiting for the answer.
+- **Import is all or nothing.** The copy is built aside, checked against the totals in the file, and takes
+  the name only when it is complete. With `replace=1` the old database serves until then, and connections
+  already using that name move to the new one by themselves. A job cannot replace the database it runs in.
+- **Settings.** The exported ones travel along, and `key=value` tokens override them, `pair_bytes` and
+  `packed_pair_nodes` included. The main-key slots cannot change (`key_slots_cannot_change`), because the
+  keys are already assigned.
+- **Left out.** `cluster_topology.json` describes the machines around a server, not its data.
+- **Damaged files are refused** — `damaged_export_file`, `truncated_export_file`, `not_an_export_file`,
+  `unsupported_export_version:<n>` — and leave nothing behind.
+
+Measured on a WebNLG graph of 229,050 names and 224,054 values at `pair_index_bytes = 2`: 64.9 MiB on disk
+became a 6.0 MB file in 0.4 s, and the import took 5.9 s for a 54.7 MiB copy.
 
 ### Value layer — the bytes
 
@@ -1127,6 +1167,7 @@ SUCCESS,fork_id=45471590a920dbcc,nodes=nodeB
 | --- | --- |
 | `SYSTEM_STATS` | Live gauges: logical cores, GOMAXPROCS, goroutines, CPU percentages, per-second disk I/O deltas, payload-cache entries/bytes/hits/misses/evictions and an advisory bypass threshold. A cheap heartbeat between ingest and reduce loops. |
 | `LOG_FLUSH [limit]` | Recent history: dump **and clear** the in-memory log ring (default depth 256). Entries come back as `payload=<base64>` decoding to a JSON array of strings — the response is still one line. |
+| `PAIR_PACK` | Move the trie nodes of the current database from one file each into shared files, in place, while it keeps serving. Writes pause only briefly (`write_pause_ms`), and an interrupted run is settled at the next open. It frees no dead space: `DB_EXPORT` + `DB_IMPORT` does. Answers `converted=0` when the nodes are already shared. Also `JOB submit PAIR_PACK`. |
 | `FILE_CHECKPOINT [IDLE=<dur>] [DROP_CACHE] [CLOSE_HANDLES]` | Force the managed-file layer to act now: flush dirty sectors, optionally drop cached sectors and release idle file handles mid-run. The manual form of what shutdown does. |
 
 **In context** — between an ingest stage and a reduce stage, check the machine, settle the files, and
@@ -1201,7 +1242,9 @@ price. The distinctions that actually matter:
 - **`CLUSTER_STATUS` vs `FORK_ASSIGN`** — the whole map vs the owners of one prefix.
 - **`SYSTEM_STATS` vs `LOG_FLUSH`** — live gauges vs recent history (and `LOG_FLUSH` is destructive:
   it clears what it returns).
-- **`RESET_DB` vs `PAIR_PURGE *`** — recreate the directory, which is the only way to adopt new trie
+- **`PAIR_PACK` vs `DB_EXPORT` + `DB_IMPORT`** — same database, nodes moved into shared files, dead space
+  kept, vs a rebuilt copy: compact, portable, and free to change the trie stride.
+- **`RESET_DB` vs `PAIR_PURGE *`** — recreate the directory empty, which adopts new trie
   overrides, vs empty the trie in place, which keeps the format pinned in `pairs/format.dat`.
 
 ### Response and paging notes
@@ -2410,8 +2453,9 @@ defined in [`src/types.go`](src/types.go) and the traversal logic lives in [`src
 - Decoded nodes stay in memory within `CHEETAH_PAIR_NODE_CACHE_MB` (64 MiB per database), so a lookup
   whose path is cached touches neither files nor locks.
 - The stride and both flags are pinned per database in `pairs/format.dat`. A database created with one
-  file per node keeps working that way; `RESET_DB` and a re-ingest adopt the shared files. A server
-  older than this format refuses to open such a database rather than misreading it.
+  file per node keeps working that way until `PAIR_PACK` moves its nodes into shared files. On a real
+  graph at `pair_index_bytes = 2` that took 96,620 node files and 378 MiB to 8 files and 26 MiB in 17 s,
+  with writes paused for 0.2 s. A server older than this format refuses to open such a database rather than misreading it.
 - **Optional main-key slot files** (`sharded_key_slots`, off by default) split the immutable 48-bit
   absolute key into slot and sequence fields. The allocator keeps one randomly selected lane for
   serial work and activates another only when every active lane is concurrently leased. Each lane

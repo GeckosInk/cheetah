@@ -938,8 +938,11 @@ func (store *graphCacheStore) updateLocked(stripe *graphCacheStripe, key []byte,
 		stripe.pending = make(map[string]graphCacheEntry)
 	}
 	stripe.pending[string(key)] = entry
-	if len(stripe.pending) >= graphCacheStripePending {
+	// Durante un DB_EXPORT la striscia cresce un po' oltre il suo tetto: riprova
+	// il prossimo aggiornamento.
+	if len(stripe.pending) >= graphCacheStripePending && store.db.tryWriteGate() {
 		store.flushStripeLocked(stripe)
+		store.db.writeGate.RUnlock()
 	}
 }
 
@@ -1312,6 +1315,12 @@ func (store *graphCacheStore) observeRun(
 		return 0, 0
 	}
 	store.ensureMaintainer()
+	// Una recall legge e non aspetta un DB_EXPORT: ciò che ha scoperto è solo
+	// cache, e lo si può perdere.
+	if !store.db.tryWriteGate() {
+		return 0, 0
+	}
+	defer store.db.writeGate.RUnlock()
 
 	links := 0
 	budget := opts.CacheLimit
@@ -1635,7 +1644,7 @@ func (store *graphCacheStore) maintain() {
 			base = graphCacheDefaultInterval
 		}
 
-		if !cfg.Enabled || store.busy() {
+		if !cfg.Enabled || store.busy() || !store.db.tryWriteGate() {
 			store.metrics.Skipped.Add(1)
 			store.idleRounds++
 		} else {
@@ -1678,6 +1687,7 @@ func (store *graphCacheStore) maintain() {
 			default:
 				store.idleRounds++
 			}
+			store.db.writeGate.RUnlock()
 		}
 
 		next := base

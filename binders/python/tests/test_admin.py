@@ -89,6 +89,29 @@ class DatabaseOperationTests(unittest.TestCase):
         admin.reset_database(self.conn, "notes", pair_bytes=2)
         self.assertEqual(self.conn.commands[-1], "RESET_DB notes pair_bytes=2")
 
+    def test_export_names_a_file_on_the_server(self) -> None:
+        done = admin.export_database(self.conn, "default", file="nightly", overwrite=True)
+        self.assertEqual(self.conn.commands[-1], "DB_EXPORT default file=nightly overwrite=1")
+        self.assertEqual((done.name, done.file, done.bytes), ("default", "nightly", 512))
+        self.assertEqual(admin.build_export_database("bench"), "DB_EXPORT bench")
+        with self.assertRaises(CheetahError):
+            admin.export_database(self.conn, "ghost")
+
+    def test_import_replaces_only_when_told_to(self) -> None:
+        with self.assertRaises(CheetahError):
+            admin.import_database(self.conn, "default", file="nightly")
+        done = admin.import_database(self.conn, "copy", file="nightly", replace=True, pair_bytes=2)
+        self.assertEqual(self.conn.commands[-1], "DB_IMPORT copy file=nightly replace=1 pair_bytes=2")
+        self.assertEqual((done.name, done.file, done.source), ("copy", "nightly", "default"))
+        with self.assertRaises(CheetahError):
+            admin.build_import_database("copy", nope=1)
+
+    def test_pack_pair_nodes_tells_when_there_was_nothing_to_do(self) -> None:
+        first, second = admin.pack_pair_nodes(self.conn), admin.pack_pair_nodes(self.conn)
+        self.assertEqual(self.conn.commands[-1], "PAIR_PACK")
+        self.assertEqual((first.converted, first.nodes, first.cleanup_pending), (True, 7, False))
+        self.assertFalse(second.converted)
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

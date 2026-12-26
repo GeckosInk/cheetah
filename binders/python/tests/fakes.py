@@ -52,6 +52,7 @@ class FakeCheetahServer:
         self.record_tables: dict[str, dict[str, Any]] = {}
         self.record_rows: dict[tuple[str, int, bytes], dict[str, Any]] = {}
         self.databases: dict[str, dict[str, Any]] = {"default": {}}
+        self.unpacked_nodes = 7
         self._next_key = 1
 
     # -- dispatch ------------------------------------------------------- #
@@ -811,6 +812,33 @@ class FakeCheetahServer:
         ]
         payload = base64.b64encode(json.dumps(infos).encode("utf-8")).decode("ascii")
         return f"SUCCESS,count={len(infos)},default=default,payload={payload}"
+
+    def _do_db_export(self, rest: str) -> str:
+        name, args = rest.split()[0], dict(part.split("=", 1) for part in rest.split()[1:])
+        if name not in self.databases:
+            return f"ERROR,database_not_found:{name}"
+        file = args.get("file", f"{name}.cheetah")
+        return (
+            f"SUCCESS,database_exported={name},file={file},bytes=512,pairs={len(self.pairs)},"
+            f"values={len(self.values)},payload_bytes=64,write_pause_ms=1,elapsed_ms=2"
+        )
+
+    def _do_db_import(self, rest: str) -> str:
+        name, args = rest.split()[0], dict(part.split("=", 1) for part in rest.split()[1:])
+        if name in self.databases and args.get("replace") != "1":
+            return f"ERROR,database_exists:{name}"
+        file = args.get("file", f"{name}.cheetah")
+        return (
+            f"SUCCESS,database_imported={name},file={file},source=default,pairs={len(self.pairs)},"
+            f"values={len(self.values)},payload_bytes=64,elapsed_ms=2"
+        )
+
+    def _do_pair_pack(self, rest: str) -> str:
+        nodes, self.unpacked_nodes = self.unpacked_nodes, 0
+        return (
+            f"SUCCESS,converted={int(nodes > 0)},nodes={nodes},own_file=0,files_removed={nodes},"
+            "cleanup_pending=0,write_pause_ms=0,elapsed_ms=1"
+        )
 
     def _do_database(self, rest: str) -> str:
         self.database = rest.split()[0] if rest.strip() else self.database

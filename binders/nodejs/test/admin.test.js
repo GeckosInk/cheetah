@@ -67,6 +67,49 @@ test('an existing database is an error, not a silent adoption', async () => {
     await assert.rejects(() => admin.createDatabase(conn, 'bench'), /database_exists/);
 });
 
+test('exportDatabase names a file on the server and reads the totals', async () => {
+    const conn = fakeConn(
+        () => 'SUCCESS,database_exported=bench,file=nightly,bytes=6014370,pairs=229050,values=224054,' +
+            'payload_bytes=12059456,write_pause_ms=367,elapsed_ms=395'
+    );
+    const done = await admin.exportDatabase(conn, 'bench', { file: 'nightly', overwrite: true });
+    assert.equal(conn.lines[0], 'DB_EXPORT bench file=nightly overwrite=1');
+    assert.equal(done.name, 'bench');
+    assert.equal(done.file, 'nightly');
+    assert.equal(done.bytes, 6014370);
+    assert.equal(done.writePauseMs, 367);
+    assert.equal(admin.buildExportDatabase('bench'), 'DB_EXPORT bench');
+});
+
+test('importDatabase replaces only when told to, and may change the settings', async () => {
+    const conn = fakeConn(
+        () => 'SUCCESS,database_imported=copy,file=nightly,source=bench,pairs=2,values=3,payload_bytes=9,elapsed_ms=12'
+    );
+    const done = await admin.importDatabase(conn, 'copy', {
+        file: 'nightly', replace: true, settings: { pair_bytes: 2 },
+    });
+    assert.equal(conn.lines[0], 'DB_IMPORT copy file=nightly replace=1 pair_bytes=2');
+    assert.equal(done.source, 'bench');
+    assert.equal(done.values, 3);
+    assert.equal(admin.buildImportDatabase('copy'), 'DB_IMPORT copy');
+    assert.throws(() => admin.buildImportDatabase('copy', { settings: { nope: 1 } }), /not understood/);
+    const refused = fakeConn(() => 'ERROR,database_exists:copy');
+    await assert.rejects(() => admin.importDatabase(refused, 'copy'), /database_exists/);
+});
+
+test('packPairNodes tells a conversion from a database that needed none', async () => {
+    const conn = fakeConn(
+        () => 'SUCCESS,converted=1,nodes=96728,own_file=1,files_removed=96764,cleanup_pending=0,write_pause_ms=224,elapsed_ms=16782'
+    );
+    const packed = await admin.packPairNodes(conn);
+    assert.equal(conn.lines[0], 'PAIR_PACK');
+    assert.equal(packed.converted, true);
+    assert.equal(packed.nodes, 96728);
+    assert.equal(packed.cleanupPending, false);
+    const idle = fakeConn(() => 'SUCCESS,converted=0,nodes=0,own_file=0,files_removed=0,cleanup_pending=0,write_pause_ms=0,elapsed_ms=0');
+    assert.equal((await admin.packPairNodes(idle)).converted, false);
+});
+
 test('configureDatabase separates hot changes from trie resets', async () => {
     const conn = fakeConn(
         () => 'SUCCESS,database_configured=bench,loaded=1,' +

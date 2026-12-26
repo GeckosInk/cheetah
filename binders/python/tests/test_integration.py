@@ -162,6 +162,31 @@ class LiveServerTests(unittest.TestCase):
             changed.applied, ("payload_cache_entries", "graph_cache_sample")
         )
 
+    def test_a_database_goes_into_one_file_and_comes_back_whole(self) -> None:
+        kv.put_value(self.conn, "export:probe", "città")
+        database = self.conn.database
+        job = jobs.submit(self.conn, admin.build_export_database(database, file="binder_python"))
+        exported = admin.parse_export(jobs.await_job(self.conn, job, poll_interval=0.1, timeout=30))
+        self.assertEqual(exported.name, database)
+        self.assertGreater(exported.bytes, 0)
+        with self.assertRaises(Exception):
+            admin.export_database(self.conn, database, file="binder_python")
+        imported = admin.import_database(
+            self.conn, "binder_restored", file="binder_python", pair_bytes=2, packed_pair_nodes=False
+        )
+        self.assertEqual(
+            (imported.source, imported.pairs, imported.values),
+            (database, exported.pairs, exported.values),
+        )
+        admin.use_database(self.conn, "binder_restored")
+        try:
+            self.assertEqual(kv.get_value(self.conn, "export:probe"), "città")
+            self.assertTrue(admin.pack_pair_nodes(self.conn).converted)
+            self.assertFalse(admin.pack_pair_nodes(self.conn).converted)
+            self.assertEqual(kv.get_value(self.conn, "export:probe"), "città")
+        finally:
+            admin.use_database(self.conn, database)
+
     def test_server_gauges_are_readable(self) -> None:
         stats = admin.system_stats(self.conn)
         self.assertGreaterEqual(stats.logical_cores or 0, 1)

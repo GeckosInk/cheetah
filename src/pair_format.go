@@ -112,6 +112,10 @@ func loadPairFormat(path string) (pairFormat, bool, error) {
 }
 
 func writePairFormat(path string, meta pairFormat) error {
+	return os.WriteFile(path, encodePairFormat(meta), 0644)
+}
+
+func encodePairFormat(meta pairFormat) []byte {
 	buf := make([]byte, pairFormatFileSize)
 	copy(buf[0:4], PairFormatFileMagic)
 	if meta.packed {
@@ -124,7 +128,7 @@ func writePairFormat(path string, meta pairFormat) error {
 	buf[6] = byte(meta.stride)
 	buf[7] = byte(meta.listMaxFillPct)
 	binary.BigEndian.PutUint32(buf[8:12], uint32(meta.listMaxBytes))
-	return os.WriteFile(path, buf, 0644)
+	return buf
 }
 
 func pairDirHasTableFiles(pairDir string) (bool, error) {

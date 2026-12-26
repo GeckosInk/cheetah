@@ -80,7 +80,10 @@ func (exec *graphQueryExecution) associationExists(id string, rel graphQueryRela
 			store.ensureMaintainer()
 			// L'epoca è quella prima della scansione. Una scrittura concorrente
 			// può rendere la voce stantia, mai farla sembrare più fresca dei dati.
-			store.observeCommonAtEpoch(signature, []graphCacheMember{{ID: answer, Score: 1}}, class, epoch)
+			if store.db.tryWriteGate() {
+				store.observeCommonAtEpoch(signature, []graphCacheMember{{ID: answer, Score: 1}}, class, epoch)
+				store.db.writeGate.RUnlock()
+			}
 		}
 	}
 	return found, nil

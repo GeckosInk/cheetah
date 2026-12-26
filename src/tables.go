@@ -590,6 +590,16 @@ type pairNodeEnv struct {
 	// pack è il contenitore condiviso; nil quando ogni nodo ha il suo file.
 	pack  *pairPackStore
 	views *pairViewCache
+	// touched raccoglie, durante una conversione, i nodi scritti o cancellati
+	// dopo la loro copia (pair_convert.go). nil = nessuna conversione. Protetto
+	// da pairMutationMu, che ogni mutazione del trie tiene già.
+	touched map[uint32]struct{}
+}
+
+func (e *pairNodeEnv) touch(id uint32) {
+	if e.touched != nil {
+		e.touched[id] = struct{}{}
+	}
 }
 
 func (e *pairNodeEnv) nodePath(id uint32) string {
@@ -779,19 +789,23 @@ func (t *PairTable) encodeHeaderLocked(count uint32) []byte {
 // budget (listMaxBytes) is the primary bound; listMaxFillPercent is an optional
 // extra cap expressed as a percentage of branch capacity, disabled by default.
 func (t *PairTable) listCapacityLocked() int {
-	recSize := t.keyWidth + PairEntrySize
-	capv := t.listMaxBytes / recSize
-	if t.listMaxFillPercent > 0 {
-		if byFill := t.span * t.listMaxFillPercent / 100; byFill < capv {
+	return pairListCapacity(t.span, t.keyWidth, t.listMaxBytes, t.listMaxFillPercent, t.env.pack != nil)
+}
+
+func pairListCapacity(span, keyWidth, listMaxBytes, listMaxFillPercent int, packed bool) int {
+	recSize := keyWidth + PairEntrySize
+	capv := listMaxBytes / recSize
+	if listMaxFillPercent > 0 {
+		if byFill := span * listMaxFillPercent / 100; byFill < capv {
 			capv = byFill
 		}
 	}
-	if t.env.pack != nil {
+	if packed {
 		largest := pairPackBodyCapacity(pairPackClassLarge) / recSize
-		if t.span <= largest {
+		if span <= largest {
 			// Tutti i rami possibili entrano in uno slot: un nodo a stride 1
 			// non ha mai motivo di prendersi un file.
-			return t.span
+			return span
 		}
 		if capv > largest {
 			capv = largest
@@ -982,6 +996,19 @@ func (t *PairTable) densePageLocked(view *pairNodeView, at int) (*pairDensePage,
 		return page, nil
 	}
 	page := emptyPairDensePage
+	if t.env.pack != nil && !t.removed && !(t.loaded && t.mode == PairModeDense) {
+		// La vista è di prima della conversione al contenitore condiviso: il
+		// file da cui leggeva può non esserci più, il nodo sì.
+		current, err := t.loadViewLocked()
+		if err != nil {
+			return nil, err
+		}
+		if !current.dense() {
+			page := densePageFromList(current, at)
+			view.pages[at].Store(page)
+			return page, nil
+		}
+	}
 	if !t.removed {
 		file, err := t.ensureFile()
 		if err != nil {
@@ -1057,6 +1084,7 @@ func (t *PairTable) WriteEntry(branchIndex uint32, entry []byte) error {
 	if t.removed {
 		return fmt.Errorf("pair table %d was deleted", t.id)
 	}
+	t.env.touch(t.id)
 	view, err := t.loadViewLocked()
 	if err != nil {
 		return err
@@ -1112,6 +1140,41 @@ func (t *PairTable) writeDenseLocked(view *pairNodeView, index uint32, entry []b
 	if page == emptyPairDensePage {
 		t.accountLocked(t.viewBytes + pairDensePageBytes)
 	}
+	return nil
+}
+
+// fill scrive un nodo ancora vuoto tutto in una volta, direttamente nel contenitore
+// in cui resterà: un ramo alla volta crescerebbe attraverso gli slot più piccoli,
+// lasciandoseli dietro. body è un corpo LIST ordinato. Lo usa solo
+// pairTrieBuilder, su un database che nessun altro legge.
+func (t *PairTable) fill(body []byte) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	view, err := t.loadViewLocked()
+	if err != nil {
+		return err
+	}
+	full := &pairNodeView{keyWidth: t.keyWidth, body: body}
+	records := full.records()
+	switch {
+	case view.dense():
+		for i := 0; i < records; i++ {
+			index, entry := full.record(i)
+			if err := t.writeDenseLocked(t.view.Load(), index, entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	case records > t.listCapacityLocked():
+		index, entry := full.record(records - 1)
+		full.body = body[:(records-1)*(t.keyWidth+PairEntrySize)]
+		return t.densifyLocked(full, index, entry)
+	}
+	if err := t.persistListLocked(view, body, 0); err != nil {
+		return err
+	}
+	t.count = uint32(records)
+	t.publishLocked(full)
 	return nil
 }
 
@@ -1189,7 +1252,9 @@ func (t *PairTable) persistListLocked(view *pairNodeView, body []byte, pos int) 
 func (t *PairTable) densifyLocked(view *pairNodeView, newIndex uint32, newEntry []byte) error {
 	if t.env.pack != nil {
 		// Un residuo di una conversione interrotta non deve riaffiorare fra gli
-		// zeri del nodo nuovo.
+		// zeri del nodo nuovo, e un handle rimasto da un tentativo fallito
+		// scriverebbe nel file appena cancellato.
+		t.releaseFileLocked()
 		if err := os.Remove(t.env.nodePath(t.id)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -1380,6 +1445,7 @@ func (t *PairTable) remove() error {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.env.touch(t.id)
 	t.releaseFileLocked()
 	dense := t.mode == PairModeDense
 	t.removed, t.count = true, 0

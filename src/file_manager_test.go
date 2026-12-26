@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -196,6 +197,68 @@ func TestManagedFileCacheSwitchKeepsWrites(t *testing.T) {
 			return
 		default:
 			mf.SetCacheEnabled(on)
+		}
+	}
+}
+
+// Più scrittori negli stessi settori mentre la cache si accende e si spegne: chi
+// scrive rilegge subito il proprio byte, e su disco devono esserci tutti. Una
+// scrittura diretta partita prima dell'ultimo flush veniva coperta dalla copia
+// del settore che era ancora in cache.
+func TestManagedFileCacheSwitchKeepsNeighbours(t *testing.T) {
+	manager := NewFileManager(2, nil)
+	defer manager.Close()
+	path := filepath.Join(t.TempDir(), "switch.table")
+	mf, err := NewManagedFile(manager, path, ManagedFileOptions{
+		CacheEnabled: true, FlushInterval: time.Millisecond, SectorSize: 512, MaxCachedSectors: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writers, size = 4, 8 * 512
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	last := make([]byte, size)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for round := 1; ; round++ {
+				for at := w; at < size; at += writers {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					value := byte(round%255 + 1)
+					if _, err := mf.WriteAt([]byte{value}, int64(at)); err != nil {
+						t.Errorf("WriteAt: %v", err)
+						return
+					}
+					last[at] = value
+					got := make([]byte, 1)
+					if _, err := mf.ReadAt(got, int64(at)); (err != nil && err != io.EOF) || got[0] != value {
+						t.Errorf("byte %d reads %d (%v) right after writing %d", at, got[0], err, value)
+						return
+					}
+				}
+			}
+		}()
+	}
+	for until, on := time.Now().Add(1500*time.Millisecond), false; time.Now().Before(until); on = !on {
+		mf.SetCacheEnabled(on)
+	}
+	close(stop)
+	wg.Wait()
+	mf.Close()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, make([]byte, size)...)
+	for at, value := range last {
+		if got[at] != value {
+			t.Fatalf("byte %d = %d on disk, want %d", at, got[at], value)
 		}
 	}
 }

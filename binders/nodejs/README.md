@@ -41,7 +41,7 @@ Each is usable on its own; higher ones are conveniences over lower ones.
 | `jobs` | Detached commands over the `JOB` envelope: `submit`, `status`, `fetch`, `results`, `awaitJob`, `supportsJobApi`. |
 | `batch` | `BATCH` — one command, N argument sets, one round trip: `buildBatch`, `runBatch`, `runBatchChunked`, `runBatchAsync`, `batch`, `parseBatchResponse`, plus `CommandBatcher`, the coalescer `CheetahClient` runs by itself. |
 | `predict` | Prediction tables: `setValue`, `query`, `train`, `contextAdjust`, `inherit`, `inheritBatch`, `backend`, `bench`. |
-| `admin` | The server and the registry of databases, not the data: `createDatabase`, `configureDatabase`, `listDatabases`, `useDatabase`, `resetDatabase`, `systemStats`, `logFlush`, `fileCheckpoint`, `clusterUpdate`/`clusterStatus`/`clusterMove`, `forkAssign`. |
+| `admin` | The server and the registry of databases, not the data: `createDatabase`, `configureDatabase`, `listDatabases`, `useDatabase`, `resetDatabase`, `exportDatabase`/`importDatabase` (one-file copy), `packPairNodes`, `systemStats`, `logFlush`, `fileCheckpoint`, `clusterUpdate`/`clusterStatus`/`clusterMove`, `forkAssign`. |
 | `keys` | Key-building primitives: fixed-width `hex`/`unhex`, `sha1`, and integer `quantize`/`bucketize`/`bucketSweep`. |
 | `vocabulary` | `TokenVocabulary` — a persisted string → uint32 allocator, both directions. |
 | `database` | `CheetahDatabase` — the plumbing an application writes around all of the above. Subclass it; its owned pool accepts the same `binary` transport option as `CheetahClient`/`CheetahPool`. |
@@ -298,6 +298,12 @@ const result = await jobs.awaitJob(pool, jobId, { pollIntervalMs: 2000 });
 // the server for its maximum bounded detached sweep.
 const recallId = await graph.recallAsync(pool, { seeds: ['cat:luna', 'person:marco'], hops: 4 });
 const recalled = await graph.awaitRecall(pool, recallId, { pollIntervalMs: 2000 });
+
+// The whole database in one file, in the server's export_dir. As a job, so that
+// a large one cannot outlast the command timeout.
+const exportId = await jobs.submit(pool, admin.buildExportDatabase('bench', { file: 'nightly' }));
+const exported = admin.parseExport(await jobs.awaitJob(pool, exportId));
+await admin.importDatabase(pool, 'bench_wide', { file: 'nightly', settings: { pair_bytes: 2 } });
 
 await admin.systemStats(pool);          // gauges; `NA` reads as null, never 0
 ```

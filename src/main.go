@@ -78,6 +78,7 @@ func runCLI(engine *Engine) {
 		if len(parts) > 1 {
 			controlArgs = parts[1]
 		}
+		currentDB = engine.refresh(currentDB)
 		// Stessi comandi di scope engine del front-end TCP, stessa funzione:
 		// vedi engineControlCommand in engine.go.
 		if handled, ok := engineControlCommand(engine, command, controlArgs); ok {

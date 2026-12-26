@@ -135,7 +135,7 @@ the connection-scoped `DATABASE` / `RESET_DB` / `EXIT` commands, which are handl
 because they mutate per-connection "current database" state.
 
 Between those two layers sits a third, smaller one: commands that address the **engine** rather than a
-database (`DB_CONFIG`, `DB_CREATE`, `DB_LIST`). A `Database` cannot see the registry it belongs to, so they cannot
+database (`DB_CONFIG`, `DB_CREATE`, `DB_LIST`, `DB_EXPORT`, `DB_IMPORT`). A `Database` cannot see the registry it belongs to, so they cannot
 live in `ExecuteCommand`; but they are not connection-scoped either, so they are implemented once in
 [`engine.go`](src/engine.go) (`engineControlCommand`) and merely *called* by both front-ends. Prefer
 that shape over a second copy in each loop.
@@ -185,7 +185,8 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   slot, and a node that outgrows it moves to a 1 KiB, then 4 KiB slot, leaving a redirect behind. Past
   that it becomes DENSE and owns `pairs/<hexid>.table`. The choice is the **magic** of
   `pairs/format.dat` (`"CHPK"` packed, `"CHPF"` one file per node), so an older server refuses a packed
-  database instead of reading it as empty, and an existing database keeps its layout until `RESET_DB`.
+  database instead of reading it as empty, and an existing database keeps its layout until `PAIR_PACK`
+  converts it in place ([`pair_convert.go`](src/pair_convert.go)).
 - **Pack slots carry their owner, and the order of writes is the crash contract.** Sector flushes are
   asynchronous, so: every slot size divides the 4 KiB sector (a node reaches disk whole or not at all);
   header and body go in one write; a moved node's new slot is flushed before its redirect, and the
@@ -193,6 +194,33 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   child or jump it pointed to is erased. A slot whose owner is another node reads as empty, never as
   borrowed keys. Freed node ids go to `pack.free` on clean close and are reused only after the next
   open, because a reader in flight may still hold one; the file is deleted as soon as it is read.
+- **`PAIR_PACK` commits with one rename.** The old node files are the truth until `pairs/format.dat` is
+  swapped; nodes written during the copy are recorded and copied again, the last ones with
+  `pairMutationMu` held. `pairs/convert.dat` (`"CHPV"`) exists from the first copied node to the last
+  removed file, and is what tells the next open to throw away an unfinished pack or to finish deleting old
+  files. A handle on a discarded node file must never recreate it
+  ([`TestDiscardedFileIsNeverRecreated`](src/pair_convert_test.go)).
+- **A write command passes `Database.writeGate`; a read must not.** `ExecuteCommand` takes the read side
+  for every command not listed in `commandSkipsWriteGate`, and an export takes the write side, which is
+  what makes it one instant. A command missing from the list only waits for exports; a *writing* command
+  put there breaks them. Commands that run others (`BATCH`, `JOB`) skip the gate and let each inner
+  command take it: two nested `RLock`s deadlock when a writer arrives between them. Cache rows written by a
+  read, and background maintenance, use `tryWriteGate` and give up. `GRAPH_CACHE config` skips it because
+  it needs the Engine lock, which `RESET_DB` holds while it waits for this gate.
+- **An export carries content, never file layout.** Absolute keys are preserved, so `main_keys.format.dat`
+  geometry travels with them and cannot be changed by an import, while the trie is rebuilt and may change
+  stride or packing. The file (`"CHDB"`, version 1) is checksummed per block; the end block repeats the
+  totals, and an import that does not match them is refused. File names inside it are matched against a
+  fixed allowlist, since they become paths. Any new per-database side file must be added to `exportFiles`
+  **and** to `databaseImporter.writeFile`, or it is lost in a copy.
+- **An import owns no name until it is whole.** It is built under a `.discarded-` directory, synced,
+  renamed to `.imported-<name>`, and only then to `<name>`. With `replace=1` the commit point is the old
+  database leaving the name: at the next start [`finishAdoption`](src/database_transfer.go) drops a
+  leftover `.imported-` if the name is still taken, and finishes the rename if it is free. Both prefixes are
+  refused as database names.
+- **A connection may hold a handle whose database was replaced.** Both front-ends pass theirs through
+  `Engine.refresh` before every command, and a gated command on a closed handle answers
+  `ERROR,database_closed` instead of writing into files that now belong to another database.
 - **A node with its own file is self-describing and adaptive.** `pairs/<hexid>.table` begins with a
   `PairHeaderSize` (12-byte) header (`"CHPT"`, version, mode, keyWidth, entry count —
   [`types.go`](src/types.go)) followed by either a sorted, binary-searched **LIST** body of
@@ -505,7 +533,8 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   defaults → file → session ([`config.go`](src/config.go), [`engine.go`](src/engine.go)). Payload-cache
   and graph-cache fields apply hot to a loaded handle; `GRAPH_CACHE config` writes the same file. This does
   **not** make geometry mutable: `pairs/format.dat` pins the trie while `main_keys.format.dat` pins
-  main-key sharding, so changed pair/key-slot settings still need a `RESET_DB`.
+  main-key sharding, so changed key-slot settings still need a `RESET_DB`; pair settings need that or an
+  export and import.
 
 ---
 
@@ -520,6 +549,8 @@ client ── TCP ──►  server.go (per-conn loop; text or binary frames)   
                          │  DATABASE / RESET_DB / EXIT handled here (front-end scope)
                          ▼
                   engine.go  ── GetDatabase(name) ──►  cheetah_data/<name>/  (lazy, cached)
+                         │  └─ database_transfer.go  DB_EXPORT / DB_IMPORT ──► database_export.go,
+                         │     database_import.go + pair_build.go ──► <data_dir>_exports/<file>
                          ▼
               database.go : ExecuteCommand(line)   ← single command router
                  │  resolves in order: micro_command.go (ALIAS, BATCH, DEL, JOB, RECORD) → command_alias.go
@@ -527,7 +558,8 @@ client ── TCP ──►  server.go (per-conn loop; text or binary frames)   
                  │    └─ jobs.go        one job manager for every async family
                  ├─ commands.go        Insert/Read/Edit/Delete, PairSet/Get/Del/Purge
                  ├─ tables.go          MainKeys / Values / Recycle / PairTable  ──► file_manager.go ──► disk
-                 │                        ├─ pair_view.go (nodes in memory), pair_pack.go (many nodes per file)
+                 │                        ├─ pair_view.go (nodes in memory), pair_pack.go (many nodes per file),
+                 │                        │  pair_convert.go (PAIR_PACK: one file per node → pack)
                  │                        └─ cache.go (payload LRU),  jump_store.go (suffix collapse)
                  ├─ reducers.go        PAIR_REDUCE counts/probs/continuations + graph degree/triangle/pagerank
                  ├─ graph.go           GRAPH_* nodes/edges/adjacency/query
@@ -575,14 +607,14 @@ handling.
   - `setupGracefulShutdown` — closes the engine + monitor on SIGINT/SIGTERM.
 - **Common mistakes:** A new connection-scoped command must be added to **both** `runCLI` here and
   `handleConnection` in [`server.go`](src/server.go); adding it to only one silently diverges CLI and
-  TCP. A command that is engine-scoped but *not* connection-scoped (`DB_CONFIG`, `DB_CREATE`, `DB_LIST`) belongs in
+  TCP. A command that is engine-scoped but *not* connection-scoped (`DB_CONFIG`, `DB_CREATE`, `DB_LIST`, `DB_EXPORT`, `DB_IMPORT`) belongs in
   `engineControlCommand` ([`engine.go`](src/engine.go)) instead, which both front-ends already call —
   that is the only shape here that cannot drift.
 
 #### [`src/server.go`](src/server.go)
 
 The TCP front-end. Accepts connections, optionally enables OS keep-alives, reads newline-delimited
-commands, and routes them exactly like the CLI (`DB_CONFIG`/`DB_CREATE`/`DB_LIST` through
+commands, and routes them exactly like the CLI (`DB_CONFIG`/`DB_CREATE`/`DB_LIST`/`DB_EXPORT`/`DB_IMPORT` through
 `engineControlCommand`, `DATABASE`/`RESET_DB` locally, else `ExecuteCommand`).
 
 It serves two wire formats over one dispatch. A connection whose **first byte is `0xC7`** is a
@@ -611,6 +643,7 @@ engine-scoped commands, since a `Database` cannot see the registry it belongs to
 - **Key symbols:** `Engine`, `GetDatabase`/`getDatabaseLocked` (lazy create + cache),
   `ResetDatabase` (close + rename + drop from map), `discardDirectory`/`sweepDiscarded`/`waitDiscarded`,
   `SetDatabaseOverrides`, `ConfigureDatabase`,
+  `refresh` (a live handle for a name whose old one was closed),
   `resolveSettingsLocked`, `EffectiveSettings`, `CreateDatabase`, `ListDatabases`/`DatabaseInfo`,
   `engineControlCommand`, `graphCacheBudget`, `DefaultDatabaseName`, `Close`.
 - **Settings layering:** `resolveSettingsLocked` composes `cfg.DatabaseDefaults` →
@@ -650,7 +683,7 @@ overrides, normalizes/clamps, and parses inline `key=value` database overrides f
   `mergeDatabaseConfig`, `mergeDatabaseOverrides`, `parseDatabaseTarget`, `validateDatabaseName`;
   the per-database settings file (`databaseSettingsFile`, `loadDatabaseSettings`,
   `saveDatabaseSettings`, `renderDatabaseOverrides`, `databaseSettingTokens`, `databaseSettingMap`).
-- **Config keys** (`config.ini`): `[server] listen_addr, data_dir, default_database,
+- **Config keys** (`config.ini`): `[server] listen_addr, data_dir, export_dir, default_database,
   keepalive_seconds|tcp_keepalive_seconds,
   graph_cache_global_capacity|graph_cache_total_capacity`; `[database] pair_bytes|pair_index_bytes,
   sharded_key_slots, key_slot_bits, payload_cache_entries, payload_cache_mb, payload_cache_bytes, adaptive_pair_index,
@@ -826,6 +859,29 @@ The shared container: many trie nodes per file, addressed by arithmetic from the
 - **Common mistakes:** a slot size that does not divide the sector breaks the "whole or not at all"
   guarantee. Never persist the free list while running, and never reuse an id freed by this process.
 
+#### [`src/pair_convert.go`](src/pair_convert.go)
+
+`PAIR_PACK`: moves an existing one-file-per-node trie into the shared container while the database serves.
+
+- **Key symbols:** `convertPairNodes` → `pairConverter` (`run`, `copyNodes`/`copyChunk`/`copyNode`,
+  `takeTouched`, `commitLocked`, `abort`), `pairNodeReader`/`readOwnPairNode` (a node read straight from its
+  file), `densifyOwnPairFile` (a LIST body too long for a slot), `sweepPairFiles`/`removeStalePairFile`,
+  `recoverPairConversion`/`resumePairSweep` (after an interruption), `writeFileDurable`,
+  `microPairPack`, `preparePairPackJob`.
+- **Common mistakes:** it moves nodes only — ids, jumps and values stay, so it reclaims nothing. It does not
+  touch `settings.ini`: `DB_LIST` reports configured settings, `pairs/format.dat` the real layout.
+- **Tests:** [`pair_convert_test.go`](src/pair_convert_test.go).
+
+#### [`src/pair_build.go`](src/pair_build.go)
+
+Builds a trie from sorted keys, bottom-up, writing each node and each jump exactly once.
+
+- **Key symbols:** `pairTrieBuilder` (`add`, `finish`, `settle`, `putJump`, `writeNode`),
+  `errPairKeysNotSorted`; `PairTable.fill` ([`tables.go`](src/tables.go)) writes a wide node directly in its
+  final container.
+- **Common mistakes:** only for an empty database nobody else sees. The result must be the trie insertion
+  would have produced, up to ids: [`pair_build_test.go`](src/pair_build_test.go) compares the two.
+
 #### [`src/pair_view.go`](src/pair_view.go)
 
 Trie nodes in memory, read without locks.
@@ -892,7 +948,8 @@ opening a legacy (headerless) directory.
 - **Common mistakes:** the marker is authoritative on reopen, so changing `pair_index_bytes` or
   `adaptive_pair_index` in `config.ini` does **not** affect an existing database (by design — the old
   behavior silently reinterpreted on-disk data). `RESET_DB <name> [pair_bytes=…] [adaptive_pair_index=…] [packed_pair_nodes=…]`
-  is the way to adopt new settings.
+  adopts new settings on an empty database, `DB_IMPORT` on a rebuilt copy, and `PAIR_PACK` turns packing on
+  in place.
 
 #### [`src/key_format.go`](src/key_format.go)
 
@@ -989,6 +1046,11 @@ memory-pressure eviction, an fd cap, and a checkpoint controller.
   `pwrite` so an older copy cannot land last, and drops the queue reservation *before* copying so a
   write that arrives meanwhile books its own flush. Eviction never picks a dirty sector nor the one
   just loaded for the caller.
+- **Switch contract:** `SetCacheEnabled` (reached by `FILE_CHECKPOINT DROP_CACHE`) holds `directMu` for the
+  whole switch, and IO that bypasses the cache enters through `enterDirect`, which takes its read side.
+  Without that, a direct write landing before the last flush was overwritten by the older cached sector, and
+  a direct read missed what only the cache held. Take `directMu` before `handleMu`; cached IO never takes it.
+  A sector is admitted only while the cache is on (`admitSector`).
 - **Common mistakes:** this is the only correct path to the backing files; bypassing it drops dirty
   data and defeats the fd cap that prevents "too many open files".
 
@@ -1001,6 +1063,41 @@ Build-tagged `fileDescriptorSoftLimit()` used to derive the default open-`PairTa
   takes half of it and caps the result. Do not reintroduce a fixed subtraction — see the
   [`database.go`](src/database.go) entry above. Covered by
   [`fd_budget_test.go`](src/fd_budget_test.go).
+
+### One-file export and import
+
+#### [`src/database_transfer.go`](src/database_transfer.go)
+
+The command half of `DB_EXPORT`/`DB_IMPORT`: arguments, file names, and the swap of a finished copy into the
+registry.
+
+- **Key symbols:** `parseTransferRequest`, `validateExportFileName` (a plain name, never a path),
+  `Config.exportDir`, `Engine.prepareTransfer` (shared by the direct and the `JOB` form),
+  `claimTransfer` (one transfer per name and per file), `exportDatabase`, `importDatabase`,
+  `adoptDatabase`, `finishAdoption`.
+- **Common mistakes:** a job lives in the database it was submitted to, so a job may not replace that one
+  (`job_database_cannot_be_replaced`).
+
+#### [`src/database_export.go`](src/database_export.go)
+
+Writes the file: header, then blocks (`info`, `file`, `values`, `pairs`, `end`), each with sequence number,
+CRC-32C and optional deflate. Written to `<file>.partial`, synced, renamed.
+
+- **Key symbols:** `exportTo` (holds `writeGate` for the whole read phase), `exportContent`, `exportFiles`
+  (settings, numeric profiles, record schemas, prediction tables), `keyLanes`/`eachRow`, `eachPairSorted`,
+  `runOrdered` (parallel work, ordered output), `errDatabaseClosing`.
+- **Common mistakes:** `cluster_topology.json` is left out on purpose — it describes machines, not data. A
+  pair whose value was deleted is exported as it is, still dangling.
+
+#### [`src/database_import.go`](src/database_import.go)
+
+Reads it back: `databaseImporter` (`apply`, `writeFile`, `writeValues`, `writePairs`, `openDatabase`),
+`readExportBlocks`, `openExportBlock`, `valueFileWriter` (dense value files and main-key rows), `syncTree`.
+
+- **Common mistakes:** nothing in the file is trusted: lengths, names, order and totals are checked before
+  use, with `damaged_export_file` as the answer. Geometry is resolved as command settings > exported
+  `settings.ini` > exported stride; key slots come from the file only.
+- **Tests:** [`database_transfer_test.go`](src/database_transfer_test.go).
 
 ### Reducers and async jobs
 
@@ -1027,7 +1124,8 @@ process-local and not persisted.
   `setProgress`/`advance`/`appendPartial`/`partialsFrom`/`snapshot`), `microJobSnapshot`
   (`progressPercent`, `counterFields`, `Available`), `microJobManager`
   (`newJob`/`getJob`/`deleteJob`), `jobTask`, `jobCommand`, `jobCommandRegistry`,
-  `registerDefaultJobCommands` (`PAIR_REDUCE`, `PREDICT_INHERIT_BATCH`, `BATCH`, `GRAPH_RECALL`),
+  `registerDefaultJobCommands` (`PAIR_REDUCE`, `PREDICT_INHERIT_BATCH`, `BATCH`, `GRAPH_RECALL`,
+  `PAIR_PACK`, `DB_EXPORT`, `DB_IMPORT`),
   `Database.submitJob`.
 - **Common mistakes:** job ids stay `<kind>_<n>` with the sequence kept **per kind**
   (`reduce_1`, `predict_inherit_1`, `graph_recall_1`) — a shared counter would renumber ids a client
@@ -1046,7 +1144,7 @@ until the dispatcher boundary so an alias formatter can read it by name), `micro
   `microOK`/`microFail`/`microFailf`/`microPending`/`microSilent`, `microHandler`, `microCall`,
   `microCommandRegistry`, `ensureCommandRegistries` (the one-time `sync.Once` that builds all three
   package-level tables), `registerDefaultMicroCommands` (`ALIAS`, `BATCH`, `DEL`, `GRAPH_CACHE`,
-  `JOB`, `RECORD`), `splitMicroArgs`,
+  `JOB`, `PAIR_PACK`, `RECORD`), `splitMicroArgs`,
   `microParseBytes`/`microEncodeBytes`, `Database.executeMicroCommand`.
 - **Common mistakes:** `microSilent()` (empty `Status`) is the "only an error to propagate" case and
   renders as the empty string — do not confuse it with `microFail`. `microEncodeBytes` always emits
@@ -1767,6 +1865,19 @@ slot, id reuse only after a clean close, a copy of the directory taken without a
 in both directions, refusal of an unknown marker version, lock-free readers during churn (`-race`), and
 the view byte budget.
 
+#### [`src/pair_convert_test.go`](src/pair_convert_test.go), [`src/pair_build_test.go`](src/pair_build_test.go)
+
+The converter against a model map (both strides), nodes at the slot limit, concurrent writers and readers
+(`-race`), an interruption before and after the commit, a corrupt node, closing mid-way, and the command surface. The
+builder against a trie made by insertion, in every container; `reachableTrie` and `checkNoDeadSpace` walk a
+trie from the root and are shared with the import tests.
+
+#### [`src/database_transfer_test.go`](src/database_transfer_test.go)
+
+Round trips across layouts, geometry changes, refusal of damaged and forged files, an export under
+concurrent writes being one instant (`-race`), reads during an export, `replace=1` under other connections,
+an import interrupted between its two renames, closing during an export, and the command surface.
+
 #### [`src/graph_quality_bench_test.go`](src/graph_quality_bench_test.go)
 
 Speed *and* relevance of the graph, gated by `CHEETAHDB_GRAPH_BENCH=1`: loads the WebNLG training
@@ -1797,6 +1908,7 @@ protection of `ManagedFile.file`, `cached` without the per-`sectorEntry` `dataMu
 `TestManagedFileKeepsNeighboursUnderSectorPressure` and `TestManagedFileCacheSwitchKeepsWrites` pin
 the dirty contract: small writes over far more sectors than the cache holds, and writes racing a cache
 switch, must all reach disk without damaging their neighbours.
+`TestManagedFileCacheSwitchKeepsNeighbours` adds several writers per sector and reads each byte back.
 
 #### [`src/lifecycle_test.go`](src/lifecycle_test.go)
 
@@ -1913,7 +2025,7 @@ structured single-hop queries, delimiter-validated ids/types),
 [`lib/alias.js`](binders/nodejs/lib/alias.js) (the `ALIAS` family: the command index, the
 argument-key dictionary and a table's numeric widths, plus `loadSession`) and
 [`lib/admin.js`](binders/nodejs/lib/admin.js) (`DB_CONFIG`/`DB_CREATE`/`DB_LIST`/`DATABASE`/`RESET_DB`,
-`SYSTEM_STATS`, `LOG_FLUSH`, `FILE_CHECKPOINT`, `CLUSTER_*`, `FORK_ASSIGN`); each of these exports a
+`DB_EXPORT`/`DB_IMPORT`, `PAIR_PACK`, `SYSTEM_STATS`, `LOG_FLUSH`, `FILE_CHECKPOINT`, `CLUSTER_*`, `FORK_ASSIGN`); each of these exports a
 pure `build*` for its commands, so a caller that writes several commands to a connection as one batch
 shares the binder's encoding instead of re-deriving base64 and `x<hex>` — and finally
 [`lib/database.js`](binders/nodejs/lib/database.js)
@@ -1947,7 +2059,7 @@ actually spawnable).
   ([`test/admin.test.js`](binders/nodejs/test/admin.test.js)), and `CheetahDatabase` against an
   in-memory stand-in that speaks the same line protocol, and the binary codec plus the `ALIAS` layer
   ([`test/binary.test.js`](binders/nodejs/test/binary.test.js)). `CHEETAH_INTEGRATION=1` additionally
-  builds the server and round-trips against it (20 subtests, one of them the whole binder driven over
+  builds the server and round-trips against it (22 subtests, one of them the whole binder driven over
   a binary connection; structured traversal is checked in both directions and transports,
   [`test/integration.test.js`](binders/nodejs/test/integration.test.js)). These are **not** part of
   `go test ./src`; run them when you change a command's response shape.
@@ -1987,7 +2099,7 @@ for joined/selected results),
 [`predict.py`](binders/python/cheetah_db/predict.py),
 [`alias.py`](binders/python/cheetah_db/alias.py) (the `ALIAS` family) and
 [`admin.py`](binders/python/cheetah_db/admin.py) (`DB_CONFIG`/`DB_CREATE`/`DB_LIST`/`DATABASE`/`RESET_DB`,
-`SYSTEM_STATS`, `LOG_FLUSH`, `FILE_CHECKPOINT`, `CLUSTER_*`, `FORK_ASSIGN`), and
+`DB_EXPORT`/`DB_IMPORT`, `PAIR_PACK`, `SYSTEM_STATS`, `LOG_FLUSH`, `FILE_CHECKPOINT`, `CLUSTER_*`, `FORK_ASSIGN`), and
 [`database.py`](binders/python/cheetah_db/database.py) (`CheetahDatabase`, the subclassable handle).
 [`binary.py`](binders/python/cheetah_db/binary.py) is the byte-wise transport, the same transcoder
 the Node binder implements (`CheetahClient(..., binary=True)`).
@@ -2012,14 +2124,14 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `BATCH` must explicitly send `continue_on_error=1` when using the binders' continue-by-default API;
   omission means stop-on-error to the server.
 - **Tests:** `python3 -m unittest discover -s tests -t .` from
-  [`binders/python/`](binders/python/) — 200 tests (185 passing + 15 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
+  [`binders/python/`](binders/python/) — 204 tests (188 passing + 16 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
   ([`tests/test_binary.py`](binders/python/tests/test_binary.py)), KV/graph/record/job
   and database-operation call shapes, and `CheetahDatabase` against an in-memory stand-in
   ([`tests/fakes.py`](binders/python/tests/fakes.py), which reproduces enough record-table semantics
   to be worth asserting against: append-only offsets, a drop that leaves a hole, a short row reading
   null, and a compaction that bumps a generation). `CHEETAH_INTEGRATION=1` additionally builds the
   server, boots it on a free port in a temporary data directory and round-trips against it
-  (15 tests, [`tests/test_integration.py`](binders/python/tests/test_integration.py), three of them
+  (16 tests, [`tests/test_integration.py`](binders/python/tests/test_integration.py), three of them
   driving the binder over a binary connection and proving a table's numeric profile is shared by
   every client). Not part of
   `go test ./src`. The stale-binary trap noted for the Node binder applies here too.
@@ -2035,6 +2147,7 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `pairs/pack{0,1,2}_<hexseg>.bin` + `pairs/pack.dat` + `pairs/pack.free` (shared trie nodes; the last
   only after a clean close), `pairs/<hexid>.table` (dense nodes, or every node when not packed) +
   `pairs/next_id.dat` + `pairs/format.dat`,
+  `pairs/convert.dat` (only while a `PAIR_PACK` is unfinished),
   `pair_jumps/{jumps.bin,index.bin,next_id.dat}`, `prediction_<name>.table`,
   `records/<table>.schema` (the `"CHRS"` record-table schemas; rows and hidden `\x08ri:` indexes live
   in the trie),
@@ -2042,6 +2155,7 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   numeric widths of the binary protocol), `cluster_topology.json`.
   Source of truth is the engine; these are outputs — but note that `settings.ini` is the one an
   operator may legitimately hand-edit, since it is the per-database half of the configuration.
+- `<data_dir>_exports/<file>` — `DB_EXPORT` files (`export_dir` moves the directory).
 
 ---
 
@@ -2136,8 +2250,24 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   (the scan walk in key order, via `eachBranch`).
 - **Tests:** [`pair_adaptive_test.go`](src/pair_adaptive_test.go), benchmark
   [`pair_adaptive_bench_test.go`](src/pair_adaptive_bench_test.go) (`CHEETAHDB_ADAPTIVE_BENCH=1`).
-- **Constraints:** existing pre-format databases must be rebuilt (`RESET_DB`); there is no in-place
-  migration.
+- **Constraints:** databases from before the format marker must be rebuilt (`RESET_DB`). One file per node
+  becomes shared files in place with `PAIR_PACK`; the stride changes only through an export and import.
+
+### One-file export, import and in-place packing — Shipped
+
+- **Behavior:** `DB_EXPORT <name> [file=] [overwrite=1]` and `DB_IMPORT <name> [file=] [replace=1]
+  [settings…]` copy a database through one compressed, checksummed file; `PAIR_PACK` moves the current
+  database's trie nodes into shared files. All three are also `JOB submit` commands.
+- **Measured** on real WebNLG graphs (229,050 names, 224,054 values), stride 2 / stride 1. `PAIR_PACK` on
+  the 13,211-entry graph: 96,620 → 8 files and 378 → 26.2 MiB in 16.8 s, writes paused 224 ms / 131,642 → 7
+  files and 514 → 33.5 MiB. Export and import: 64.9 MiB → 6.0 MB file → 54.7 MiB, import 5.9 s / 74.1 MiB →
+  6.0 MB → 64.9 MiB, import 6.6 s.
+- **Owners:** [`database_transfer.go`](src/database_transfer.go), [`database_export.go`](src/database_export.go),
+  [`database_import.go`](src/database_import.go), [`pair_build.go`](src/pair_build.go),
+  [`pair_convert.go`](src/pair_convert.go).
+- **Constraints:** writes wait for the whole read phase of an export (0.4–1.5 s above), so use the `JOB`
+  form on a large database; import time is mostly one `fsync` per distinct payload size; key slots cannot
+  change on import; `cluster_topology.json` is not exported.
 
 ### Reducers — Shipped
 
@@ -2293,7 +2423,8 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
 - **Clients:** `admin.createDatabase`/`configureDatabase`/`listDatabases`/`useDatabase`/`resetDatabase`
   (snake_case in Python) in both binders,
   which also refuse a setting name the server does not know before sending it.
-- **Constraint:** trie geometry still needs `RESET_DB` because `pairs/format.dat` is authoritative.
+- **Constraint:** trie geometry still needs `RESET_DB`, or an export and import, because
+  `pairs/format.dat` is authoritative.
 
 <a id="feature-binary-protocol"></a>
 ### Byte-wise (binary) protocol — Shipped
@@ -2481,7 +2612,7 @@ value; encoding those code units as UTF-8 a second time turns `é` into `Ã©` a
   [`server.go`](src/server.go) `handleConnection`; everything else routes through `ExecuteCommand`.
 - **Safe pattern:** put new logic in `ExecuteCommand` whenever possible; if it needs the engine but
   not the connection, put it in `engineControlCommand` ([`engine.go`](src/engine.go)) — both
-  front-ends call it, so there is one implementation (`DB_CONFIG`, `DB_CREATE`, `DB_LIST`). Only a genuinely
+  front-ends call it, so there is one implementation (`DB_CONFIG`, `DB_CREATE`, `DB_LIST`, `DB_EXPORT`, `DB_IMPORT`). Only a genuinely
   connection-scoped command justifies editing both front-ends together.
 
 ---
@@ -2495,6 +2626,8 @@ plus the two front-end handlers. There is no generated API manifest.
 | --- | --- |
 | `DATABASE`, `RESET_DB`, `EXIT` (connection-scoped) | [`main.go`](src/main.go) `runCLI`, [`server.go`](src/server.go) `handleConnection`, [`engine.go`](src/engine.go) |
 | `DB_CONFIG`, `DB_CREATE`, `DB_LIST` (engine-scoped) | [`engine.go`](src/engine.go) `engineControlCommand`, called by both front-ends |
+| `DB_EXPORT`, `DB_IMPORT` (engine-scoped, also `JOB submit`) | [`database_transfer.go`](src/database_transfer.go), [`database_export.go`](src/database_export.go), [`database_import.go`](src/database_import.go) |
+| `PAIR_PACK` (micro-command, also `JOB submit`) | [`pair_convert.go`](src/pair_convert.go) |
 | `ALIAS`, `BATCH`, `DEL`, `GRAPH_CACHE`, `JOB`, `RECORD` (micro-commands) | [`micro_alias.go`](src/micro_alias.go), [`batch.go`](src/batch.go), [`micro_del.go`](src/micro_del.go), [`micro_graph_cache.go`](src/micro_graph_cache.go), [`micro_job.go`](src/micro_job.go), [`jobs.go`](src/jobs.go), [`micro_record.go`](src/micro_record.go) |
 | `ALIAS list/get/keys/types/profile/digest` | [`micro_alias.go`](src/micro_alias.go), [`command_index.go`](src/command_index.go), [`binary_profile.go`](src/binary_profile.go) |
 | The binary framing itself (no command of its own — a codec over every line) | [`binary_protocol.go`](src/binary_protocol.go), [`server.go`](src/server.go) `handleBinaryConnection` |
@@ -2639,14 +2772,15 @@ There are no environment variables for a single database — the file *is* the p
 
 Environment variables read by the server (all verified in-tree):
 
-- **Server:** `CHEETAH_CONFIG_PATH`, `CHEETAH_LISTEN_ADDR`, `CHEETAH_DATA_DIR`, `CHEETAH_DEFAULT_DB`,
+- **Server:** `CHEETAH_CONFIG_PATH`, `CHEETAH_LISTEN_ADDR`, `CHEETAH_DATA_DIR`, `CHEETAH_EXPORT_DIR` (default
+  `<data_dir>_exports`), `CHEETAH_DEFAULT_DB`,
   `CHEETAH_TCP_KEEPALIVE_SECONDS`, `CHEETAH_MAX_PAIR_TABLES`, `CHEETAH_PAIR_INDEX_BYTES`,
   `CHEETAH_HEADLESS`, `CHEETAH_LOG_LEVEL`.
 - **Adaptive pair index:** `CHEETAH_ADAPTIVE_PAIR_INDEX` (default on; accepts `1/0`, `true/false`,
   `yes/no`, `on/off`), `CHEETAH_PAIR_LIST_MAX_BYTES` (default 4096),
   `CHEETAH_PAIR_LIST_MAX_FILL_PERCENT` (default 0 = off), `CHEETAH_PACKED_PAIR_NODES` (default on,
-  same boolean dialect). All only apply when a database is **created** — thereafter
-  `pairs/format.dat` wins ([`pair_format.go`](src/pair_format.go)).
+  same boolean dialect). All only apply when a database is **created** (or rebuilt by `DB_IMPORT`) —
+  thereafter `pairs/format.dat` wins ([`pair_format.go`](src/pair_format.go)).
 - **Trie nodes in memory** ([`pair_view.go`](src/pair_view.go)): `CHEETAH_PAIR_NODE_CACHE_MB`
   (default 64, per open database; a value that is not a positive integer means the default).
 - **Main-key slots:** `CHEETAH_SHARDED_KEY_SLOTS` (default off, same boolean dialect) and
@@ -2703,8 +2837,14 @@ seen in old docs are **client-side**; the server does not read them.
 | Sharded keys: concurrent uniqueness/read/pair/reopen, exclusive adaptive leases, lane-local recycling, pinned-format guards | [`key_slots_test.go`](src/key_slots_test.go) |
 | Shared node container ≡ ordered map across deletes, evictions and reopens (both strides) | [`TestPackedNodesMatchModelAcrossReopen`](src/pair_pack_test.go) |
 | Slot growth, owner check, id reuse after clean close only, copy without close, format pinning and version refusal | [`TestPackedNodeGrowsThroughSlotClasses`, `TestPackedNodeRejectsForeignSlot`, `TestPackedNodeIDsAreReusedOnlyAfterCleanClose`, `TestPackedDatabaseOpensAfterCrash`, `TestPackedFormatIsPinnedAtCreation`, `TestPairFormatRefusesUnknownVersion`](src/pair_pack_test.go) |
+| `PAIR_PACK`: same trie as a model map, nodes at the slot limit, concurrent writes, interruption before and after the commit, close mid-way, corrupt node, command surface | [`pair_convert_test.go`](src/pair_convert_test.go) (`-race`) |
+| Bottom-up builder ≡ insertion in every container; unsorted keys refused | [`TestPairBuilderMatchesInsertedTrie`, `TestPairBuilderRefusesUnsortedKeys`](src/pair_build_test.go) |
+| Export → import keeps keys, names, hidden flags and side files; no dead space; geometry rules | [`TestExportImportRoundTrip`, `TestImportLeavesNoDeadSpace`, `TestImportGeometry`](src/database_transfer_test.go) |
+| Damaged or forged export files are refused and leave nothing behind | [`TestImportRefusesDamagedFiles`, `TestImportRefusesForgedContents`](src/database_transfer_test.go) |
+| An export is one instant under writes, and reads answer meanwhile | [`TestExportIsOneInstantUnderWrites`, `TestReadsAnswerWhileAnExportRuns`](src/database_transfer_test.go) (`-race`) |
+| `replace=1`: other connections follow, an interrupted swap is finished or dropped, a close stops an export | [`TestReplacedDatabaseServesOtherConnections`, `TestInterruptedImportIsFinishedOrDropped`, `TestExportStopsWhenTheDatabaseCloses`, `TestTransferCommandSurface`](src/database_transfer_test.go) |
 | Lock-free node reads and scans never lose a stable key during churn; view cache byte budget | [`TestPackedReadsStayConsistentDuringChurn`, `TestPairNodeViewsStayWithinBudget`](src/pair_pack_test.go) (`-race`) |
-| A cached write is never lost to eviction, flush order or a cache switch | [`TestManagedFileKeepsNeighboursUnderSectorPressure`, `TestManagedFileCacheSwitchKeepsWrites`](src/file_manager_test.go) |
+| A cached write is never lost to eviction, flush order or a cache switch | [`TestManagedFileKeepsNeighboursUnderSectorPressure`, `TestManagedFileCacheSwitchKeepsWrites`, `TestManagedFileCacheSwitchKeepsNeighbours`](src/file_manager_test.go) |
 | Adaptive container ≡ always-dense (set/get/scan/delete, both strides) | [`TestAdaptiveMatchesFixed`](src/pair_adaptive_test.go) |
 | LIST→DENSE densify + ordered `PopulatedBranchIndices` over a sparse body | [`TestPairTableListToDense`](src/pair_adaptive_test.go) |
 | LIST insert/replace/delete ordering + count | [`TestPairTableListDelete`](src/pair_adaptive_test.go), [`TestAdaptivePairListLifecycle`](src/pair_adaptive_test.go) |
@@ -2826,7 +2966,8 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
 - **On-disk compatibility:** the byte formats in [`types.go`](src/types.go) and the `CHPREDTB` prediction
   format are unversioned wire contracts. The pair-node container **is** versioned (`"CHPT"` header +
   `PairFormatVersion`) and pinned per database by `pairs/format.dat` (`"CHPF"` for one file per node,
-  `"CHPK"` for shared files; there is no in-place migration between the two). The main-key mode is
+  `"CHPK"` for shared files; `PAIR_PACK` goes from the first to the second, never back). An export file is
+  versioned (`"CHDB"`) and an unknown version is refused. The main-key mode is
   pinned separately by `main_keys.format.dat` (`"CHKS"`); an old unsharded database gains that marker
   on open, while requesting sharding over its single file is refused. Record-table schemas
   are versioned too (`"CHRS"` + `RecordFormatVersion`, [`record_schema.go`](src/record_schema.go));
@@ -2840,7 +2981,9 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
   default. There is **no auth, TLS, or access control** — bind it to a trusted network or loopback.
   The one place where wire input reaches the filesystem as a *path* is the database name, which
   `validateDatabaseName` ([`config.go`](src/config.go)) keeps to a single component; record-table names
-  are constrained the same way (`validateRecordTableName`). Any new name-to-path mapping must
+  are constrained the same way (`validateRecordTableName`), and so are export file names
+  (`validateExportFileName`) and the names inside an export. Anyone who can reach the port can export a
+  database into `export_dir` and import what is there. Any new name-to-path mapping must
   validate before joining.
   `CLUSTER_GOSSIP` accepts base64 JSON from peers and applies fork payloads; only enable clustering
   among trusted nodes.
@@ -2857,7 +3000,9 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
 
 ### Shipped
 
-- Shared trie-node files with lock-free in-memory node views (`packed_pair_nodes`, new databases).
+- Shared trie-node files with lock-free in-memory node views (`packed_pair_nodes`, new databases), and
+  `PAIR_PACK` to convert an existing one in place.
+- One-file database export and import (`DB_EXPORT`/`DB_IMPORT`), rebuilt without dead space.
 - KV store, pair-trie namespaces with jump-node compression, cursored `PAIR_SCAN`/`PAIR_SUMMARY`/
   `PAIR_PURGE`.
 - Optional contention-adaptive main-key slot files with per-lane recycling and pinned geometry.
@@ -2895,20 +3040,20 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
 - **Node.js binder** ([`binders/nodejs/`](binders/nodejs/)) — dependency-free client: codec, pooled
   TCP client, KV/graph/record/job/prediction/admin helpers, key primitives, token vocabulary,
   subclassable `CheetahDatabase`, the binary transport and the `ALIAS` discovery layer, and a
-  test-server launcher. Verified by its own suite (147 passing unit tests, one gated integration test) plus a live round-trip against a spawned server (`CHEETAH_INTEGRATION=1`, 21 subtests: KV,
+  test-server launcher. Verified by its own suite (151 passing unit tests, one gated integration test) plus a live round-trip against a spawned server (`CHEETAH_INTEGRATION=1`, 22 subtests: KV,
   UTF-8 payloads, batch writes, cursor paging, the `continuations` reducer, vocabulary allocation,
   `GRAPH_RECALL` convergence, a record table through define/partial-write/add/drop/compact/drop,
   `DB_CREATE` with its own settings, a detached `JOB` reduce, server gauges, subclass lifecycle,
-  layout-mismatch refusal, `RESET_DB` across a pool, pipelining, text/binary joined projection,
+  layout-mismatch refusal, `RESET_DB` across a pool, one-file export/import plus `PAIR_PACK`, pipelining, text/binary joined projection,
   distinct continuation and exact count).
 - **Python binder** ([`binders/python/`](binders/python/)) — standard-library-only client covering
   the same surface, with the differences that follow from a synchronous host (no pipelining; one
-  socket per thread; binary payloads base64 rather than latin1). Verified by its own suite (181 passing
-  tests against an in-memory stand-in, 15 gated integration skips) plus a live round-trip against a spawned server
-  (`CHEETAH_INTEGRATION=1`, 15 tests: UTF-8 and binary payloads, `PAIR_PUT_BATCH`, hidden pairs,
+  socket per thread; binary payloads base64 rather than latin1). Verified by its own suite (188 passing
+  tests against an in-memory stand-in, 16 gated integration skips) plus a live round-trip against a spawned server
+  (`CHEETAH_INTEGRATION=1`, 16 tests: UTF-8 and binary payloads, `PAIR_PUT_BATCH`, hidden pairs,
   cursor paging, the `continuations` reducer, graph write/degree/recall, record-table lifecycle and
   schema evolution, `DB_CREATE` settings, a detached `JOB` reduce,
-  `SYSTEM_STATS`/`FILE_CHECKPOINT`, vocabulary allocation, layout guard, `RESET_DB` and text/binary
+  one-file export/import plus `PAIR_PACK`, `SYSTEM_STATS`/`FILE_CHECKPOINT`, vocabulary allocation, layout guard, `RESET_DB` and text/binary
   joined projection, distinct continuation and exact count).
 - **Both binders wrap the same command inventory.** A command added on the Go side is not finished
   until both spell it: that parity is the point of keeping them in this repository.

@@ -32,7 +32,7 @@ Each is usable on its own; higher ones are conveniences over lower ones.
 | `jobs` | The `JOB` micro-command: `submit`, `status`, `fetch`, `results`, `await_job`, `supports_job_api`. |
 | `batch` | `BATCH` — one command, N argument sets, one round trip: `build_batch`, `run_batch`, `run_batch_chunked`, `run_batch_async`, `batch`, `parse_batch_response`, plus `BatchCollector`/`AutoBatchPolicy`, the client-level coalescing. |
 | `predict` | Prediction tables: `set_value`, `query`, `train`, `context_adjust`, `inherit`, `inherit_batch`, `backend`, `bench`. |
-| `admin` | The server and the registry of databases, not the data: `create_database`, `list_databases`, `use_database`, `reset_database`, `system_stats`, `log_flush`, `file_checkpoint`, `cluster_*`, `fork_assign`. |
+| `admin` | The server and the registry of databases, not the data: `create_database`, `list_databases`, `use_database`, `reset_database`, `export_database`/`import_database` (one-file copy), `pack_pair_nodes`, `system_stats`, `log_flush`, `file_checkpoint`, `cluster_*`, `fork_assign`. |
 | `keys` | Key-building primitives: fixed-width `hex_segment`/`unhex`, `sha1`, and integer `quantize`/`bucketize`/`bucket_sweep`. |
 | `vocabulary` | `TokenVocabulary` — a persisted string → uint32 allocator, both directions. |
 | `database` | `CheetahDatabase` — the plumbing an application writes around all of the above. Subclass it. |
@@ -270,7 +270,7 @@ ones (`SYSTEM_STATS`, `LOG_FLUSH`, `FILE_CHECKPOINT`, the `CLUSTER_*` family,
 ## Databases of their own
 
 ```python
-from cheetah_db import admin
+from cheetah_db import admin, jobs
 
 # Settings that override the server's [database] section for this database
 # alone, persisted next to its data so they survive a restart.
@@ -284,6 +284,12 @@ admin.create_database(
 )
 admin.configure_database(conn, "bench", payload_cache_mb=128, graph_cache_sample=0.5)
 admin.list_databases(conn)      # name, path, loaded, ad_hoc, settings
+
+# The whole database in one file, in the server's export_dir. As a job, so that
+# a large one cannot outlast the client's timeout.
+job = jobs.submit(conn, admin.build_export_database("bench", file="nightly"))
+exported = admin.parse_export(jobs.await_job(conn, job))
+admin.import_database(conn, "bench_wide", file="nightly", pair_bytes=2)
 ```
 
 `create_database` refuses a name that already exists — that refusal is the whole

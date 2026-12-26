@@ -81,7 +81,7 @@ func TestDatabaseConfigAppliesHotSettingsAndReportsTrieReset(t *testing.T) {
 	if db2.branchCodec.chunkBytes != 1 {
 		t.Fatalf("pair marker did not win after restart: stride=%d", db2.branchCodec.chunkBytes)
 	}
-	if db2.pairNodes.pack == nil {
+	if db2.pairNodes.Load().pack == nil {
 		t.Fatal("packed_pair_nodes=0 moved an existing database out of its shared files")
 	}
 }

@@ -101,6 +101,23 @@ func densePageEntry(page *pairDensePage, index uint32) []byte {
 	return page[at : at+PairEntrySize : at+PairEntrySize]
 }
 
+// densePageFromList ricostruisce una pagina DENSE dai record di una vista LIST.
+func densePageFromList(view *pairNodeView, at int) *pairDensePage {
+	base := uint32(at) << pairDensePageShift
+	page := emptyPairDensePage
+	for i, _ := view.search(base); i < view.records(); i++ {
+		index, entry := view.record(i)
+		if index >= base+pairDensePageEntries {
+			break
+		}
+		if page == emptyPairDensePage {
+			page = new(pairDensePage)
+		}
+		copy(densePageEntry(page, index), entry)
+	}
+	return page
+}
+
 // pagedIndex associa un ID sequenziale a un puntatore: due indirezioni e
 // nessun lock in lettura, dove una sync.Map calcolava un hash e scatolava la
 // chiave a ogni nodo attraversato.

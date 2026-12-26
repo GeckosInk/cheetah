@@ -354,6 +354,11 @@ func preparePredictInheritJob(db *Database, args string) (jobTask, microResponse
 		Meta:     []microField{mf("table", tableName)},
 		Counters: []string{"merged", "skipped", "failed"},
 		Run: func(job *microJob) ([]microField, error) {
+			db.writeGate.RLock()
+			defer db.writeGate.RUnlock()
+			if db.closing.Load() {
+				return nil, errDatabaseClosing
+			}
 			merged, skipped, failed := db.runPredictInheritBatch(table, requests, defaultMerge, func(res inheritResult) {
 				job.advance(1, map[string]int{
 					"merged":  res.merged,

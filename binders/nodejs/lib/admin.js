@@ -9,8 +9,8 @@
 // Two scopes are deliberately kept apart here, because the server keeps them
 // apart:
 //
-//   - `DB_CREATE`/`DB_CONFIG`/`DB_LIST` address the **engine** — the registry — and change
-//     nothing about the connection that issues them.
+//   - `DB_CREATE`/`DB_CONFIG`/`DB_LIST`/`DB_EXPORT`/`DB_IMPORT` address the **engine** —
+//     the registry — and change nothing about the connection that issues them.
 //   - `DATABASE`/`RESET_DB` are **connection-scoped**: they change what *this*
 //     socket is pointing at, so on a pool they must be broadcast or the pool
 //     must be constructed with the database it should open.
@@ -169,6 +169,101 @@ async function resetDatabase(conn, name = null, settings = null) {
     return sendOrThrow(conn, line, 'RESET_DB');
 }
 
+function buildExportDatabase(name, { file = null, overwrite = false } = {}) {
+    const parts = ['DB_EXPORT', String(name)];
+    if (file) parts.push(`file=${file}`);
+    if (overwrite) parts.push('overwrite=1');
+    return parts.join(' ');
+}
+
+function buildImportDatabase(name, { file = null, replace = false, settings = null } = {}) {
+    const parts = ['DB_IMPORT', String(name)];
+    if (file) parts.push(`file=${file}`);
+    if (replace) parts.push('replace=1');
+    return [...parts, ...settingTokens(settings)].join(' ');
+}
+
+/**
+ * `DB_EXPORT` — write a whole database into one compact file.
+ *
+ * The file lives **on the server**, in its `export_dir`: `file` is a plain name
+ * (default `<name>.cheetah`), never a path. An existing file is refused unless
+ * `overwrite`. Reads go on while it runs, writes to that database wait
+ * (`writePauseMs`), so on a large one submit it as a job instead of holding a
+ * connection past its timeout:
+ *
+ *     const id = await jobs.submit(conn, admin.buildExportDatabase('bench'));
+ *     const done = admin.parseExport(await jobs.awaitJob(conn, id));
+ */
+async function exportDatabase(conn, name, options) {
+    return parseExport(await sendOrThrow(conn, buildExportDatabase(name, options), `DB_EXPORT ${name}`));
+}
+
+function parseExport(response) {
+    const count = (field) => numericField(response.fields, field, 0);
+    return {
+        name: response.fields.database_exported,
+        file: response.fields.file,
+        bytes: count('bytes'),
+        pairs: count('pairs'),
+        values: count('values'),
+        payloadBytes: count('payload_bytes'),
+        writePauseMs: count('write_pause_ms'),
+        elapsedMs: count('elapsed_ms'),
+        response,
+    };
+}
+
+/**
+ * `DB_IMPORT` — rebuild a database from a `DB_EXPORT` file, absolute keys included.
+ *
+ * The name must be free unless `replace`, which drops the database that holds it
+ * once the new one is complete; other connections move to the new one by
+ * themselves. `settings` override the exported ones, trie geometry included, but
+ * not the main-key slots: the keys are already assigned. As a job it cannot
+ * replace the database the job runs in.
+ */
+async function importDatabase(conn, name, options) {
+    return parseImport(await sendOrThrow(conn, buildImportDatabase(name, options), `DB_IMPORT ${name}`));
+}
+
+function parseImport(response) {
+    const count = (field) => numericField(response.fields, field, 0);
+    return {
+        name: response.fields.database_imported,
+        file: response.fields.file,
+        source: response.fields.source,
+        pairs: count('pairs'),
+        values: count('values'),
+        payloadBytes: count('payload_bytes'),
+        elapsedMs: count('elapsed_ms'),
+        response,
+    };
+}
+
+/**
+ * `PAIR_PACK` — move the trie nodes of **the current database** from one file each
+ * into shared files, in place and without a restart. Answers `converted: false`
+ * when there was nothing to do. Also a job: `jobs.submit(conn, 'PAIR_PACK')`.
+ */
+async function packPairNodes(conn) {
+    return parsePairPack(await sendOrThrow(conn, 'PAIR_PACK', 'PAIR_PACK'));
+}
+
+function parsePairPack(response) {
+    const count = (field) => numericField(response.fields, field, 0);
+    return {
+        converted: response.fields.converted === '1',
+        nodes: count('nodes'),
+        ownFile: count('own_file'),
+        filesRemoved: count('files_removed'),
+        cleanupPending: response.fields.cleanup_pending === '1',
+        writePauseMs: count('write_pause_ms'),
+        elapsedMs: count('elapsed_ms'),
+        response,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Server gauges and maintenance
 // ---------------------------------------------------------------------------
@@ -276,15 +371,23 @@ module.exports = {
     DATABASE_SETTINGS,
     buildConfigureDatabase,
     buildCreateDatabase,
+    buildExportDatabase,
+    buildImportDatabase,
     clusterMove,
     clusterStatus,
     clusterUpdate,
     createDatabase,
     configureDatabase,
+    exportDatabase,
     fileCheckpoint,
     forkAssign,
+    importDatabase,
     listDatabases,
     logFlush,
+    packPairNodes,
+    parseExport,
+    parseImport,
+    parsePairPack,
     resetDatabase,
     systemStats,
     useDatabase,

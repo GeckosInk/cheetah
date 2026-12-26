@@ -17,18 +17,29 @@ from .protocol import Response, build_command, build_key_value_command, numeric_
 __all__ = [
     "DATABASE_SETTINGS",
     "DatabaseConfigChange",
+    "DatabaseExport",
+    "DatabaseImport",
     "DatabaseInfo",
+    "PairPackResult",
     "SystemStats",
+    "build_export_database",
+    "build_import_database",
     "cluster_gossip",
     "cluster_move",
     "cluster_status",
     "cluster_update",
     "create_database",
     "configure_database",
+    "export_database",
     "file_checkpoint",
     "fork_assign",
+    "import_database",
     "list_databases",
     "log_flush",
+    "pack_pair_nodes",
+    "parse_export",
+    "parse_import",
+    "parse_pair_pack",
     "reset_database",
     "system_stats",
     "use_database",
@@ -327,6 +338,175 @@ def file_checkpoint(
             except ValueError:
                 return 0
     return int(numeric_field(response.fields, "file_checkpoint_flushed", 0) or 0)
+
+
+@dataclass(frozen=True)
+class DatabaseExport:
+    """What ``DB_EXPORT`` wrote. ``write_pause_ms`` is how long writes waited."""
+
+    name: str
+    file: str
+    bytes: int
+    pairs: int
+    values: int
+    payload_bytes: int
+    write_pause_ms: int
+    elapsed_ms: int
+    response: Response
+
+
+@dataclass(frozen=True)
+class DatabaseImport:
+    """What ``DB_IMPORT`` rebuilt; ``source`` is the name it was exported under."""
+
+    name: str
+    file: str
+    source: str
+    pairs: int
+    values: int
+    payload_bytes: int
+    elapsed_ms: int
+    response: Response
+
+
+@dataclass(frozen=True)
+class PairPackResult:
+    """Outcome of ``PAIR_PACK``; ``converted`` is false when nothing needed it."""
+
+    converted: bool
+    nodes: int
+    own_file: int
+    files_removed: int
+    cleanup_pending: bool
+    write_pause_ms: int
+    elapsed_ms: int
+    response: Response
+
+
+def _count(response: Response, field: str) -> int:
+    return int(numeric_field(response.fields, field, 0) or 0)
+
+
+def build_export_database(name: str, *, file: str | None = None, overwrite: bool = False) -> str:
+    parts = ["DB_EXPORT", str(name)]
+    if file:
+        parts.append(f"file={file}")
+    if overwrite:
+        parts.append("overwrite=1")
+    return " ".join(parts)
+
+
+def build_import_database(
+    name: str,
+    settings: Mapping[str, Any] | None = None,
+    *,
+    file: str | None = None,
+    replace: bool = False,
+    **kwargs: Any,
+) -> str:
+    parts = ["DB_IMPORT", str(name)]
+    if file:
+        parts.append(f"file={file}")
+    if replace:
+        parts.append("replace=1")
+    parts.extend(f"{key}={value}" for key, value in _settings_fields(settings, **kwargs).items())
+    return " ".join(parts)
+
+
+def parse_export(response: Response) -> DatabaseExport:
+    return DatabaseExport(
+        name=response.field_value("database_exported", "") or "",
+        file=response.field_value("file", "") or "",
+        bytes=_count(response, "bytes"),
+        pairs=_count(response, "pairs"),
+        values=_count(response, "values"),
+        payload_bytes=_count(response, "payload_bytes"),
+        write_pause_ms=_count(response, "write_pause_ms"),
+        elapsed_ms=_count(response, "elapsed_ms"),
+        response=response,
+    )
+
+
+def parse_import(response: Response) -> DatabaseImport:
+    return DatabaseImport(
+        name=response.field_value("database_imported", "") or "",
+        file=response.field_value("file", "") or "",
+        source=response.field_value("source", "") or "",
+        pairs=_count(response, "pairs"),
+        values=_count(response, "values"),
+        payload_bytes=_count(response, "payload_bytes"),
+        elapsed_ms=_count(response, "elapsed_ms"),
+        response=response,
+    )
+
+
+def parse_pair_pack(response: Response) -> PairPackResult:
+    return PairPackResult(
+        converted=response.field_value("converted", "0") == "1",
+        nodes=_count(response, "nodes"),
+        own_file=_count(response, "own_file"),
+        files_removed=_count(response, "files_removed"),
+        cleanup_pending=response.field_value("cleanup_pending", "0") == "1",
+        write_pause_ms=_count(response, "write_pause_ms"),
+        elapsed_ms=_count(response, "elapsed_ms"),
+        response=response,
+    )
+
+
+def export_database(
+    conn: Any, name: str, *, file: str | None = None, overwrite: bool = False
+) -> DatabaseExport:
+    """``DB_EXPORT`` — write a whole database into one compact file.
+
+    The file lives **on the server**, in its ``export_dir``: ``file`` is a plain
+    name (default ``<name>.cheetah``), never a path. An existing file is refused
+    unless ``overwrite``. Reads go on while it runs, writes to that database
+    wait, so on a large one submit it as a job::
+
+        job = jobs.submit(conn, admin.build_export_database("bench"))
+        done = admin.parse_export(jobs.await_job(conn, job))
+    """
+    response = conn.send(build_export_database(name, file=file, overwrite=overwrite))
+    if not response.ok:
+        raise CheetahError(f"cheetah DB_EXPORT {name} failed: {response.reason}", response=response)
+    return parse_export(response)
+
+
+def import_database(
+    conn: Any,
+    name: str,
+    settings: Mapping[str, Any] | None = None,
+    *,
+    file: str | None = None,
+    replace: bool = False,
+    **kwargs: Any,
+) -> DatabaseImport:
+    """``DB_IMPORT`` — rebuild a database from a ``DB_EXPORT`` file, keys included.
+
+    The name must be free unless ``replace``, which drops the database that holds
+    it once the new one is complete; other connections move to the new one by
+    themselves. ``settings`` override the exported ones, trie geometry included,
+    but not the main-key slots: the keys are already assigned. As a job it cannot
+    replace the database the job runs in.
+    """
+    response = conn.send(
+        build_import_database(name, settings, file=file, replace=replace, **kwargs)
+    )
+    if not response.ok:
+        raise CheetahError(f"cheetah DB_IMPORT {name} failed: {response.reason}", response=response)
+    return parse_import(response)
+
+
+def pack_pair_nodes(conn: Any) -> PairPackResult:
+    """``PAIR_PACK`` — move the **current** database's trie nodes into shared files.
+
+    In place, without a restart; a no-op on a database that already shares them.
+    Also a job: ``jobs.submit(conn, "PAIR_PACK")``.
+    """
+    response = conn.send("PAIR_PACK")
+    if not response.ok:
+        raise CheetahError(f"cheetah PAIR_PACK failed: {response.reason}", response=response)
+    return parse_pair_pack(response)
 
 
 # --------------------------------------------------------------------------- #

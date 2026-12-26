@@ -466,6 +466,18 @@ func (p *PredictionTable) flushDirty(force bool) {
 	p.dirtyKeys = nil
 }
 
+// persistedBytes rende la tabella come sta su disco, dopo avercela portata.
+func (p *PredictionTable) persistedBytes() ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, err := os.Stat(p.path); p.dirty || err != nil {
+		if err := p.persistLocked(); err != nil {
+			return nil, err
+		}
+	}
+	return os.ReadFile(p.path)
+}
+
 func (p *PredictionTable) pruneDirtyEntriesLocked() {
 	if p.purgeThreshold <= 0 || len(p.entries) == 0 {
 		return

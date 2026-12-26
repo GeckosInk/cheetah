@@ -38,29 +38,41 @@ type Database struct {
 	valuesTables        sync.Map
 	recycleTables       sync.Map
 	pairTables          pagedIndex[PairTable] // Nodi della TreeTable per ID (pair_view.go)
-	pairNodes           *pairNodeEnv
-	graphEdges          pagedIndex[graphEdgeMemo] // Archi decodificati, vedi graphGetEdgeByPairKey
-	fileManager         *FileManager
-	pairTableCache      *pairTableCache
-	payloadCache        *payloadCache
-	mu                  sync.Mutex
-	pairMutationMu      sync.Mutex // Serializza insert/delete sul trie dei pair, vedi setPairValue/deletePairValue
-	pairDir             string     // Path alla cartella /pairs
-	nextPairIDPath      string     // Path al file che memorizza il contatore
-	jumpDataPath        string
-	jumpIndexPath       string
-	jumpMu              sync.Mutex
-	resources           *ResourceMonitor
-	settingsMu          sync.RWMutex
-	settings            DatabaseConfig
-	settingsPersist     func(DatabaseOverrides) error
-	branchCodec         pairBranchCodec
-	adaptivePairs       bool // adaptive per-node LIST/DENSE container enabled
-	pairListMaxBytes    int  // LIST densify byte budget
-	pairListMaxFillPct  int  // optional extra densify cap (% of capacity, 0 = off)
-	jumpDir             string
-	nextJumpIDPath      string
-	nextJumpID          atomic.Uint32
+	// pairNodes cambia una volta sola, quando una conversione passa il trie al
+	// contenitore condiviso (pair_convert.go).
+	pairNodes atomic.Pointer[pairNodeEnv]
+	convertMu sync.Mutex  // Tenuto da chi converte o ripulisce i file dei nodi
+	exportMu  sync.Mutex  // Tenuto da DB_EXPORT
+	closing   atomic.Bool // Chiusura iniziata: conversione ed export si fermano
+	// writeGate è preso in lettura da ogni comando che scrive e in scrittura da
+	// DB_EXPORT, che così vede un solo istante e mai un comando a metà. Le letture
+	// non ci passano: vedi commandSkipsWriteGate.
+	writeGate sync.RWMutex
+	// prepareTransfer viene dall'Engine: un Database non vede il registro di cui
+	// fa parte, ma DB_EXPORT e DB_IMPORT devono poter girare come job.
+	prepareTransfer    func(command, args string) (jobTask, microResponse)
+	graphEdges         pagedIndex[graphEdgeMemo] // Archi decodificati, vedi graphGetEdgeByPairKey
+	fileManager        *FileManager
+	pairTableCache     *pairTableCache
+	payloadCache       *payloadCache
+	mu                 sync.Mutex
+	pairMutationMu     sync.Mutex // Serializza insert/delete sul trie dei pair, vedi setPairValue/deletePairValue
+	pairDir            string     // Path alla cartella /pairs
+	nextPairIDPath     string     // Path al file che memorizza il contatore
+	jumpDataPath       string
+	jumpIndexPath      string
+	jumpMu             sync.Mutex
+	resources          *ResourceMonitor
+	settingsMu         sync.RWMutex
+	settings           DatabaseConfig
+	settingsPersist    func(DatabaseOverrides) error
+	branchCodec        pairBranchCodec
+	adaptivePairs      bool // adaptive per-node LIST/DENSE container enabled
+	pairListMaxBytes   int  // LIST densify byte budget
+	pairListMaxFillPct int  // optional extra densify cap (% of capacity, 0 = off)
+	jumpDir            string
+	nextJumpIDPath     string
+	nextJumpID         atomic.Uint32
 	// jumpIDReserved è il fondo dell'ultima prenotazione scritta su disco: gli
 	// ID sotto di esso si consegnano senza toccare il filesystem (jump_store.go).
 	jumpIDReserved   atomic.Uint32
@@ -262,8 +274,9 @@ const (
 var errPairNotFound = errors.New("pair not found")
 
 type PairScanResult struct {
-	Value []byte
-	Key   uint64
+	Value  []byte
+	Key    uint64
+	Hidden bool
 }
 
 type pairSummaryBranch struct {
@@ -458,6 +471,11 @@ func NewDatabase(name, path string, monitor *ResourceMonitor, cfg DatabaseConfig
 		return nil, err
 	}
 
+	sweepPending, err := recoverPairConversion(pairDir, pairFmt.packed)
+	if err != nil {
+		return nil, err
+	}
+
 	codec, err := newPairBranchCodec(pairFmt.stride)
 	if err != nil {
 		return nil, err
@@ -520,7 +538,7 @@ func NewDatabase(name, path string, monitor *ResourceMonitor, cfg DatabaseConfig
 		graphQueryCursorKey: cursorKey,
 	}
 	views := &pairViewCache{limit: pairNodeCacheBytesFromEnv(), manager: fileManager, tables: &db.pairTables}
-	db.pairNodes = &pairNodeEnv{
+	nodes := &pairNodeEnv{
 		manager: fileManager,
 		tracker: db.pairTableCache,
 		dir:     pairDir,
@@ -528,11 +546,12 @@ func NewDatabase(name, path string, monitor *ResourceMonitor, cfg DatabaseConfig
 		views:   views,
 	}
 	if pairFmt.packed {
-		db.pairNodes.pack, err = openPairPackStore(fileManager, pairDir)
+		nodes.pack, err = openPairPackStore(fileManager, pairDir)
 		if err != nil {
 			return nil, err
 		}
 	}
+	db.pairNodes.Store(nodes)
 	db.predictStore = newPredictionManager(path)
 	db.recordStore = newRecordManager(filepath.Join(path, "records"))
 	db.graphCache = newGraphCacheStore(db, graphCacheConfigFromDatabaseConfig(effective))
@@ -576,6 +595,9 @@ func NewDatabase(name, path string, monitor *ResourceMonitor, cfg DatabaseConfig
 		}
 	}
 	keepMainKeysOpen = true
+	if sweepPending {
+		db.resumePairSweep()
+	}
 	return db, nil
 }
 
@@ -597,6 +619,16 @@ func (db *Database) Close() error {
 
 func (db *Database) shutdown() error {
 	var firstErr error
+	// Una conversione in corso scrive con percorsi, non solo con handle: dopo
+	// un RESET_DB finirebbe nella directory del database nuovo.
+	db.closing.Store(true)
+	db.convertMu.Lock()
+	db.convertMu.Unlock()
+	db.exportMu.Lock()
+	db.exportMu.Unlock()
+	// I comandi già dentro finiscono; quelli dopo trovano closing.
+	db.writeGate.Lock()
+	db.writeGate.Unlock()
 	// Il maintainer della cache scrive nella trie come qualsiasi altro
 	// scrittore: va fermato e atteso *prima* che i file sotto di lui spariscano.
 	db.graphCache.CloseAndWait()
@@ -628,7 +660,7 @@ func (db *Database) shutdown() error {
 	if db.fileManager != nil {
 		db.fileManager.Close()
 	}
-	if err := db.pairNodes.pack.saveFree(); err != nil {
+	if err := db.pairNodes.Load().pack.saveFree(); err != nil {
 		firstErr = err
 	}
 	db.closeJumpStore()
@@ -709,7 +741,7 @@ func (db *Database) loadNextPairTableID() error {
 // consegnarne il primo ID, così un crash può solo bruciare ID mai usati. Una
 // scrittura per ID costava un open+write+close per ogni nodo nuovo del trie.
 func (db *Database) getNewPairTableID() (uint32, error) {
-	if id, ok := db.pairNodes.pack.takeReusableID(); ok {
+	if id, ok := db.pairNodes.Load().pack.takeReusableID(); ok {
 		return id, nil
 	}
 	newID := db.nextPairTableID.Add(1) - 1
@@ -734,7 +766,7 @@ func (db *Database) getNewPairTableID() (uint32, error) {
 // getPairTable ora accetta un uint32 ID.
 func (db *Database) getPairTable(tableID uint32) (*PairTable, error) {
 	if table := db.pairTables.load(tableID); table != nil {
-		if db.pairNodes.pack == nil {
+		if db.pairNodes.Load().pack == nil {
 			db.pairTableCache.Touch(table)
 		}
 		return table, nil
@@ -745,7 +777,7 @@ func (db *Database) getPairTable(tableID uint32) (*PairTable, error) {
 	if table := slot.Load(); table != nil {
 		return table, nil
 	}
-	table, err := NewPairTable(db.pairNodes, tableID, db.branchCodec.branchCount, db.adaptivePairs, db.pairListMaxBytes, db.pairListMaxFillPct)
+	table, err := NewPairTable(db.pairNodes.Load(), tableID, db.branchCodec.branchCount, db.adaptivePairs, db.pairListMaxBytes, db.pairListMaxFillPct)
 	if err != nil {
 		return nil, err
 	}
@@ -1164,7 +1196,7 @@ func (db *Database) resolveScanPrefix(prefix []byte, acc *pairScanAccumulator) (
 		path = append(path, chunk...)
 		offset += len(chunk)
 		if offset == targetLen && acc != nil && entryHasTerminal(entry) && acc.shouldInclude(entryIsHidden(entry)) {
-			acc.add(path, decodeAbsoluteKey(entry))
+			acc.add(path, decodeAbsoluteKey(entry), entryIsHidden(entry))
 		}
 		if entryHasJump(entry) {
 			jumpBytes := node.Bytes
@@ -1192,7 +1224,7 @@ func (db *Database) resolveScanPrefix(prefix []byte, acc *pairScanAccumulator) (
 				offset += len(jumpBytes)
 			}
 			if acc != nil && prefixWithinJump && node.HasTerminal && acc.shouldInclude(node.HiddenTerminal) {
-				acc.add(path, node.TerminalKey)
+				acc.add(path, node.TerminalKey, node.HiddenTerminal)
 			}
 			if node.NextTableID == 0 {
 				return 0, path, nil, nil
@@ -1584,6 +1616,57 @@ func (db *Database) collectSingleBranchPath(tableID uint32) ([]byte, bool, bool,
 	return nil, false, false, 0, 0, nil, nil, false, fmt.Errorf("jump reload limit exceeded (collect single branch table=%d)", tableID)
 }
 
+// databaseClosedResponse risponde a chi scrive attraverso un handle chiuso da un
+// RESET_DB o da un DB_IMPORT replace=1: i suoi file ora sono di un altro database.
+const databaseClosedResponse = "ERROR,database_closed"
+
+// commandSkipsWriteGate elenca i comandi che non passano da writeGate: quelli che
+// leggono soltanto, e quelli che ne lanciano altri, i quali ci passano per conto
+// loro (due RLock annidate si bloccano se nel mezzo arriva chi scrive). Un comando
+// che non è qui aspetta la fine di un export: è il lato giusto su cui sbagliare.
+// Le righe della cache del grafo, che una lettura può scrivere, usano
+// tryWriteGate.
+func commandSkipsWriteGate(command, args string) bool {
+	switch command {
+	case "READ", "PAIR_GET", "PAIR_SCAN", "PAIR_SUMMARY", "PAIR_REDUCE",
+		"GRAPH_NODE_GET", "GRAPH_EDGE_GET", "GRAPH_NEIGHBORS", "GRAPH_DEGREE", "GRAPH_NEIGHBOR_TYPES",
+		"GRAPH_QUERY", "GRAPH_RECALL", "GRAPH_SIMILAR", "GRAPH_AMBIGUITY_GET",
+		"PREDICT_QUERY", "SYSTEM_STATS", "LOG_FLUSH", "CLUSTER_STATUS", "ALIAS":
+		return true
+	case "BATCH", "JOB", "PAIR_PACK",
+		"PAIR_REDUCE_ASYNC", "PAIR_REDUCE_STATUS", "PAIR_REDUCE_FETCH",
+		"PREDICT_INHERIT_ASYNC", "PREDICT_INHERIT_STATUS", "PREDICT_INHERIT_FETCH",
+		"GRAPH_RECALL_ASYNC", "GRAPH_RECALL_STATUS", "GRAPH_RECALL_FETCH":
+		return true
+	case "RECORD":
+		switch target, _ := cutMicroTarget(args); target {
+		case "get", "read", "scan", "select", "reduce", "where", "schema", "info", "describe", "tables", "list":
+			return true
+		}
+	case "GRAPH_CACHE":
+		// config passa dall'Engine, che durante un RESET_DB aspetta questa porta
+		// con il proprio lock in mano.
+		switch target, _ := cutMicroTarget(args); target {
+		case "stats", "status", "info", "config", "tune", "get", "read", "links", "shortcuts", "common", "converge", "convergence":
+			return true
+		}
+	}
+	return false
+}
+
+// tryWriteGate è l'ingresso di chi scrive di sua iniziativa e può rinunciare: non
+// aspetta un export. Se rende true va chiuso con writeGate.RUnlock.
+func (db *Database) tryWriteGate() bool {
+	if !db.writeGate.TryRLock() {
+		return false
+	}
+	if db.closing.Load() {
+		db.writeGate.RUnlock()
+		return false
+	}
+	return true
+}
+
 // ExecuteCommand analizza ed esegue un comando.
 func (db *Database) ExecuteCommand(line string) (string, error) {
 	trimmed := strings.TrimSpace(line)
@@ -1598,6 +1681,14 @@ func (db *Database) ExecuteCommand(line string) (string, error) {
 	}
 
 	logVerbosef("Received command=%s args=%s", command, summarizeArg(args))
+
+	if !commandSkipsWriteGate(command, args) {
+		db.writeGate.RLock()
+		defer db.writeGate.RUnlock()
+		if db.closing.Load() {
+			return databaseClosedResponse, nil
+		}
+	}
 
 	var response string
 	var err error
@@ -2204,14 +2295,14 @@ func (a *pairScanAccumulator) capacity() int {
 	return a.limit + 1
 }
 
-func (a *pairScanAccumulator) add(value []byte, key uint64) {
+func (a *pairScanAccumulator) add(value []byte, key uint64, hidden bool) {
 	if len(a.cursor) > 0 && bytes.Compare(value, a.cursor) <= 0 {
 		return
 	}
 	if a.cutoff != nil && bytes.Compare(value, a.cutoff) >= 0 {
 		return
 	}
-	item := PairScanResult{Value: a.keep(value), Key: key}
+	item := PairScanResult{Value: a.keep(value), Key: key, Hidden: hidden}
 	capacity := a.capacity()
 	n := len(a.top)
 	if !a.heaped && (n == 0 || bytes.Compare(a.top[n-1].Value, value) < 0) {
@@ -2559,7 +2650,7 @@ func (db *Database) walkPairTable(tableID uint32, path, cursor, partial []byte, 
 			return false, err
 		}
 		if entryHasTerminal(entry) && acc.shouldInclude(entryIsHidden(entry)) {
-			acc.add(value, decodeAbsoluteKey(entry))
+			acc.add(value, decodeAbsoluteKey(entry), entryIsHidden(entry))
 		}
 		if node == nil {
 			if !entryHasChild(entry) {
@@ -2572,7 +2663,7 @@ func (db *Database) walkPairTable(tableID uint32, path, cursor, partial []byte, 
 			return true, nil
 		}
 		if node.HasTerminal && acc.shouldInclude(node.HiddenTerminal) {
-			acc.add(value, node.TerminalKey)
+			acc.add(value, node.TerminalKey, node.HiddenTerminal)
 		}
 		if node.NextTableID == 0 {
 			return true, nil

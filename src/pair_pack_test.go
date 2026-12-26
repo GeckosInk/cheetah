@@ -93,7 +93,7 @@ func TestPackedNodesMatchModelAcrossReopen(t *testing.T) {
 		want := make(map[string]uint64)
 		for round := 0; round < 3; round++ {
 			db := openPackedTestDB(t, dir, stride)
-			db.pairNodes.views.limit = 16 << 10
+			db.pairNodes.Load().views.limit = 16 << 10
 			for i := 0; i < 2500; i++ {
 				key := packedKey(rng)
 				if _, exists := want[key]; exists && rng.Intn(2) == 0 {
@@ -172,7 +172,7 @@ func TestPackedNodeGrowsThroughSlotClasses(t *testing.T) {
 	if len(classes) != 4 {
 		t.Fatalf("the node skipped a container: %v", classes)
 	}
-	if free := len(db.pairNodes.pack.free[pairPackClassMedium]); free != 1 {
+	if free := len(db.pairNodes.Load().pack.free[pairPackClassMedium]); free != 1 {
 		t.Fatalf("the outgrown medium slot must be free again, got %d", free)
 	}
 }
@@ -218,9 +218,9 @@ func TestPackedNodeIDsAreReusedOnlyAfterCleanClose(t *testing.T) {
 	if _, err := db.PairPurgeWithOptions([]byte("old:"), 0, false); err != nil {
 		t.Fatal(err)
 	}
-	retired := len(db.pairNodes.pack.retired)
-	if retired == 0 || len(db.pairNodes.pack.reusable) != 0 {
-		t.Fatalf("retired=%d reusable=%d: ids must wait for the next open", retired, len(db.pairNodes.pack.reusable))
+	retired := len(db.pairNodes.Load().pack.retired)
+	if retired == 0 || len(db.pairNodes.Load().pack.reusable) != 0 {
+		t.Fatalf("retired=%d reusable=%d: ids must wait for the next open", retired, len(db.pairNodes.Load().pack.reusable))
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -228,7 +228,7 @@ func TestPackedNodeIDsAreReusedOnlyAfterCleanClose(t *testing.T) {
 
 	db = openPackedTestDB(t, dir, 1)
 	defer db.Close()
-	if got := len(db.pairNodes.pack.reusable); got != retired {
+	if got := len(db.pairNodes.Load().pack.reusable); got != retired {
 		t.Fatalf("reopened with %d reusable ids, want %d", got, retired)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "pairs", pairPackFreeFile)); !os.IsNotExist(err) {
@@ -299,7 +299,7 @@ func TestPackedFormatIsPinnedAtCreation(t *testing.T) {
 
 		cfg.PackedPairNodes = !packed
 		db = open()
-		if got := db.pairNodes.pack != nil; got != packed {
+		if got := db.pairNodes.Load().pack != nil; got != packed {
 			t.Fatalf("created packed=%v, reopened packed=%v", packed, got)
 		}
 		if mustGetPair(t, db, "alpha") != 1 || mustGetPair(t, db, "alto") != 2 {
@@ -345,7 +345,7 @@ func TestPackedReadsStayConsistentDuringChurn(t *testing.T) {
 	forBothStrides(t, func(t *testing.T, stride int) {
 		db := openPackedTestDB(t, t.TempDir(), stride)
 		defer db.Close()
-		db.pairNodes.views.limit = 8 << 10
+		db.pairNodes.Load().views.limit = 8 << 10
 		stable := make([]string, 200)
 		for i := range stable {
 			stable[i] = fmt.Sprintf("s:%03d:stable", i)
@@ -417,7 +417,7 @@ func TestPairNodeViewsStayWithinBudget(t *testing.T) {
 	db := openPackedTestDB(t, t.TempDir(), 1)
 	defer db.Close()
 	const limit = 64 << 10
-	db.pairNodes.views.limit = limit
+	db.pairNodes.Load().views.limit = limit
 	for i := 0; i < 4000; i++ {
 		mustSetPair(t, db, fmt.Sprintf("%05d", i*7), uint64(i+1))
 	}
@@ -426,7 +426,7 @@ func TestPairNodeViewsStayWithinBudget(t *testing.T) {
 			t.Fatalf("key %d = %d", i, got)
 		}
 	}
-	if total := db.pairNodes.views.total.Load(); total > 2*limit || total < 0 {
+	if total := db.pairNodes.Load().views.total.Load(); total > 2*limit || total < 0 {
 		t.Fatalf("views hold %d bytes with a limit of %d", total, limit)
 	}
 }

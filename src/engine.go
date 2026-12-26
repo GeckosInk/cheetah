@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 )
 
 // Prefisso delle directory che RESET_DB ha già staccato dal loro nome e che
@@ -29,6 +28,8 @@ type Engine struct {
 	monitor          *ResourceMonitor
 	graphCacheBudget *graphCacheBudget
 	discards         sync.WaitGroup
+	transfers        sync.Map // export e import in corso, vedi claimTransfer
+	stopped          bool     // Close è passata: refresh non riapre più niente
 }
 
 func NewEngine(cfg *Config, monitor *ResourceMonitor) (*Engine, error) {
@@ -57,6 +58,9 @@ func (e *Engine) sweepDiscarded() {
 		return
 	}
 	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), restoredDatabasePrefix) {
+			e.finishAdoption(entry.Name())
+		}
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), discardedDatabasePrefix) {
 			continue
 		}
@@ -92,6 +96,26 @@ func (e *Engine) GetDatabase(name string) (*Database, error) {
 	return e.getDatabaseLocked(name)
 }
 
+// refresh rende l'handle da usare per il prossimo comando di una connessione.
+// Un'altra può aver chiuso il database con RESET_DB o DB_IMPORT replace=1: il suo
+// nome ora porta altri file, e il vecchio handle non deve più toccarli.
+func (e *Engine) refresh(db *Database) *Database {
+	if !db.closing.Load() {
+		return db
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopped {
+		return db
+	}
+	current, err := e.getDatabaseLocked(db.Name())
+	if err != nil {
+		logErrorf("Failed to reopen database %s: %v", db.Name(), err)
+		return db
+	}
+	return current
+}
+
 func (e *Engine) getDatabaseLocked(name string) (*Database, error) {
 	if db, exists := e.databases[name]; exists {
 		return db, nil
@@ -119,6 +143,13 @@ func (e *Engine) getDatabaseLocked(name string) (*Database, error) {
 	db.setSettingsPersister(func(overrides DatabaseOverrides) error {
 		return e.persistDatabaseOverrides(name, overrides)
 	})
+	db.prepareTransfer = func(command, args string) (jobTask, microResponse) {
+		run, failure := e.prepareTransfer(db, command, args)
+		if run == nil {
+			return jobTask{}, failure
+		}
+		return jobTask{Run: func(job *microJob) ([]microField, error) { return run(job.setProgress) }}, failure
+	}
 
 	e.databases[name] = db
 	logInfof("Loaded database: %s", name)
@@ -248,10 +279,7 @@ func (e *Engine) ResetDatabase(name string) error {
 	// connessione mentre il server stava ancora lavorando, e ogni run che
 	// iniziava con un reset non partiva affatto. Appena il rename ritorna il
 	// nome è libero e riapribile vuoto; i byte se ne vanno in background.
-	discarded := filepath.Join(
-		e.basePath,
-		fmt.Sprintf("%s%s-%d", discardedDatabasePrefix, name, time.Now().UnixNano()),
-	)
+	discarded := e.discardedPath(name)
 	if err := os.Rename(dbPath, discarded); err != nil {
 		// Un rename può fallire per ragioni che la cancellazione non ha
 		// (permessi sulla directory padre): meglio lento che rotto.
@@ -418,6 +446,8 @@ func (e *Engine) ConfigureDatabase(name string, overrides DatabaseOverrides) (Da
 //
 //	DB_CONFIG <nome> [key=value …]  persiste e applica le impostazioni mutabili
 //	DB_CREATE <nome> [key=value …]  crea un database nuovo con impostazioni proprie
+//	DB_EXPORT <nome> [file=…]       scrive il database in un file solo
+//	DB_IMPORT <nome> [file=…]       lo ricostruisce da quel file
 //	DB_LIST                         elenca i database e le loro impostazioni efficaci
 //
 // Rende (risposta, true) se il comando gli appartiene.
@@ -466,6 +496,8 @@ func engineControlCommand(engine *Engine, command string, args string) (string, 
 			target,
 			strings.Join(databaseSettingTokens(settings), ","),
 		), true
+	case "DB_EXPORT", "DB_IMPORT":
+		return engine.transferCommand(command, args), true
 	case "DB_LIST":
 		infos, err := engine.ListDatabases()
 		if err != nil {
@@ -505,6 +537,7 @@ func (e *Engine) DefaultDatabaseName() string {
 func (e *Engine) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.stopped = true
 	if len(e.databases) == 0 {
 		return
 	}

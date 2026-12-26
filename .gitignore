@@ -1,5 +1,6 @@
 cheetah-server
 cheetah_data/*
+cheetah_data_exports/
 
 # The Node binder has no dependencies, but a consumer may install into it.
 binders/nodejs/node_modules/

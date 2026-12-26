@@ -93,6 +93,13 @@ AUTO_BATCH_EXCLUDED = NON_BATCHABLE + (
     "CLUSTER_GOSSIP",
     "CLUSTER_MOVE",
     "FORK_ASSIGN",
+    "PAIR_PACK",
+    # Engine-scoped: BATCH runs inside a database and cannot reach them at all.
+    "DB_CONFIG",
+    "DB_CREATE",
+    "DB_EXPORT",
+    "DB_IMPORT",
+    "DB_LIST",
 )
 
 

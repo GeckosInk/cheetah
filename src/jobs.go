@@ -348,6 +348,24 @@ func registerDefaultJobCommands(registry *jobCommandRegistry) {
 		Kind:    "graph_recall",
 		Prepare: prepareGraphRecallJob,
 	})
+	registry.Register(&jobCommand{
+		Name:    "PAIR_PACK",
+		Kind:    "pair_pack",
+		Prepare: preparePairPackJob,
+	})
+	for _, name := range []string{"DB_EXPORT", "DB_IMPORT"} {
+		registry.Register(&jobCommand{
+			Name: name,
+			Kind: strings.ToLower(name),
+			Prepare: func(db *Database, args string) (jobTask, microResponse, error) {
+				if db.prepareTransfer == nil {
+					return jobTask{}, microFail("engine_unavailable"), nil
+				}
+				task, failure := db.prepareTransfer(name, args)
+				return task, failure, nil
+			},
+		})
+	}
 }
 
 // submitJob prepara, registra e avvia. Torna il job oppure la risposta di

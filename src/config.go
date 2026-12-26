@@ -15,6 +15,7 @@ import (
 type Config struct {
 	ListenAddr               string
 	DataDir                  string
+	ExportDir                string // vuota: vedi exportDir
 	DefaultDatabase          string
 	MaxPairTables            int
 	TCPKeepAliveSeconds      int
@@ -160,6 +161,8 @@ func assignConfigValue(section, key, val string, cfg *Config) {
 			if val != "" {
 				cfg.DataDir = val
 			}
+		case "export_dir":
+			cfg.ExportDir = val
 		case "default_database":
 			if val != "" {
 				cfg.DefaultDatabase = val
@@ -309,6 +312,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("CHEETAH_DATA_DIR")); v != "" {
 		cfg.DataDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("CHEETAH_EXPORT_DIR")); v != "" {
+		cfg.ExportDir = v
 	}
 	if v := strings.TrimSpace(os.Getenv("CHEETAH_DEFAULT_DB")); v != "" {
 		cfg.DefaultDatabase = v
@@ -775,6 +781,10 @@ func loadDatabaseSettings(path string) (DatabaseOverrides, error) {
 		}
 		return DatabaseOverrides{}, err
 	}
+	return parseDatabaseSettings(data)
+}
+
+func parseDatabaseSettings(data []byte) (DatabaseOverrides, error) {
 	var tokens []string
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
@@ -870,7 +880,7 @@ func validateDatabaseName(name string) error {
 	}
 	// Riservato: RESET_DB ci sposta le directory in attesa di cancellazione.
 	// Un client che potesse nominarle riaprirebbe un corpus a metà rimozione.
-	if strings.HasPrefix(name, discardedDatabasePrefix) {
+	if strings.HasPrefix(name, discardedDatabasePrefix) || strings.HasPrefix(name, restoredDatabasePrefix) {
 		return fmt.Errorf("invalid database name %q", name)
 	}
 	for _, r := range name {

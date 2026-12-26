@@ -325,6 +325,50 @@ func (s *pairPackStore) settleSlot(class uint8, slot uint32, size int) error {
 	return nil
 }
 
+// header legge la sola intestazione primaria di un nodo; ok è falso se il nodo
+// nel contenitore non c'è.
+func (s *pairPackStore) header(id uint32) (pairPackSlotHeader, bool, error) {
+	var buf [pairPackHeaderSize]byte
+	if err := s.readSlot(pairPackClassPrimary, id, buf[:]); err != nil {
+		return pairPackSlotHeader{}, false, err
+	}
+	header, ok := decodePairPackSlotHeader(buf[:])
+	if !ok || header.owner != id {
+		return pairPackSlotHeader{}, false, nil
+	}
+	return header, true, nil
+}
+
+func (s *pairPackStore) eachSegment(fn func(*ManagedFile) error) error {
+	for class := range s.segments {
+		list := s.segments[class].Load()
+		if list == nil {
+			continue
+		}
+		for _, file := range *list {
+			if file == nil {
+				continue
+			}
+			if err := fn(file); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// persist porta il contenitore su disco con fsync, contatori compresi.
+func (s *pairPackStore) persist() error {
+	if err := s.eachSegment((*ManagedFile).persist); err != nil {
+		return err
+	}
+	err := syncPath(filepath.Join(s.dir, pairPackStateFile))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
 func (s *pairPackStore) allocateSlot(class uint8) (uint32, error) {
 	s.allocMu.Lock()
 	defer s.allocMu.Unlock()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
@@ -722,7 +723,15 @@ type ManagedFile struct {
 	// contenuto è noto (vuoto, o zeri fino a PreallocateSize) e chi lo apre
 	// può saltare la lettura dell'intestazione.
 	created bool
+	// directMu separa l'IO che salta la cache (RLock) dal momento in cui la cache
+	// si accende o si spegne (Lock): vedi SetCacheEnabled. Va preso prima di
+	// handleMu, e chi passa dalla cache non lo tocca.
+	directMu sync.RWMutex
+	// discarded (sotto handleMu) vieta di riaprire il file: vedi discard.
+	discarded bool
 }
+
+var errFileDiscarded = errors.New("file_discarded")
 
 func NewManagedFile(manager *FileManager, path string, opts ManagedFileOptions) (*ManagedFile, error) {
 	if opts.SectorSize <= 0 {
@@ -876,6 +885,10 @@ func (mf *ManagedFile) acquireHandle() (*os.File, handleLease, error) {
 	mf.handleMu.RUnlock()
 
 	mf.handleMu.Lock()
+	if mf.discarded {
+		mf.handleMu.Unlock()
+		return nil, handleLease{}, errFileDiscarded
+	}
 	if mf.file == nil {
 		file, err := mf.openWithReclaim()
 		if err != nil {
@@ -1020,16 +1033,34 @@ func (mf *ManagedFile) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	direct := mf.enterDirect()
+	if direct {
+		defer mf.directMu.RUnlock()
+	}
 	file, lease, err := mf.acquireHandle()
 	if err != nil {
 		return 0, err
 	}
 	defer lease.release()
-
-	if !mf.cacheEnabled.Load() {
+	if direct {
 		return file.ReadAt(p, off)
 	}
 	return mf.readWithCache(file, p, off)
+}
+
+// enterDirect dice se l'IO deve saltare la cache; se sì tiene directMu in
+// lettura, e tocca al chiamante lasciarlo. Durante uno spegnimento aspetta: fino
+// ad allora su disco manca ciò che è solo in cache.
+func (mf *ManagedFile) enterDirect() bool {
+	if mf.cacheEnabled.Load() {
+		return false
+	}
+	mf.directMu.RLock()
+	if mf.cacheEnabled.Load() {
+		mf.directMu.RUnlock()
+		return false
+	}
+	return true
 }
 
 func (mf *ManagedFile) readWithCache(file *os.File, p []byte, off int64) (int, error) {
@@ -1099,7 +1130,12 @@ func (mf *ManagedFile) readThrough(p []byte, off int64) error {
 // l'intervallo, senza fsync. Dà un ordine fra due scritture altrimenti
 // asincrone: prima il dato, poi il puntatore che lo rende raggiungibile.
 func (mf *ManagedFile) flushRange(off, size int64) {
-	if !mf.cacheEnabled.Load() || size <= 0 {
+	if size <= 0 {
+		return
+	}
+	if mf.enterDirect() {
+		// Cache spenta, e spegnendosi ha già scritto tutto.
+		mf.directMu.RUnlock()
 		return
 	}
 	for sector := off / mf.sectorSize; sector <= (off+size-1)/mf.sectorSize; sector++ {
@@ -1108,26 +1144,46 @@ func (mf *ManagedFile) flushRange(off, size int64) {
 }
 
 func (mf *ManagedFile) WriteAt(p []byte, off int64) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+	written := 0
+	for written < len(p) {
+		var n int
+		var err error
+		if mf.enterDirect() {
+			n, err = mf.writeDirect(p[written:], off+int64(written))
+			mf.directMu.RUnlock()
+		} else {
+			n, err = mf.writeWithCache(p[written:], off+int64(written))
+		}
+		written += n
+		if err != nil {
+			return written, err
+		}
 	}
+	return written, nil
+}
+
+func (mf *ManagedFile) writeDirect(p []byte, off int64) (int, error) {
 	file, lease, err := mf.acquireHandle()
 	if err != nil {
 		return 0, err
 	}
 	defer lease.release()
-
-	if !mf.cacheEnabled.Load() {
-		n, err := file.WriteAt(p, off)
-		if err == nil {
-			mf.touch()
-		}
-		return n, err
+	n, err := file.WriteAt(p, off)
+	if err == nil {
+		mf.touch()
 	}
-	return mf.writeWithCache(file, p, off)
+	return n, err
 }
 
-func (mf *ManagedFile) writeWithCache(file *os.File, p []byte, off int64) (int, error) {
+// writeWithCache si ferma prima della fine, senza errore, se la cache viene
+// spenta: il resto lo riprende WriteAt per la via diretta, che vuole directMu e
+// quindi il descrittore già lasciato.
+func (mf *ManagedFile) writeWithCache(p []byte, off int64) (int, error) {
+	file, lease, err := mf.acquireHandle()
+	if err != nil {
+		return 0, err
+	}
+	defer lease.release()
 	written := 0
 	for written < len(p) {
 		sectorIdx := (off + int64(written)) / mf.sectorSize
@@ -1139,9 +1195,7 @@ func (mf *ManagedFile) writeWithCache(file *os.File, p []byte, off int64) (int, 
 		}
 		stored, cached := mf.storeInSector(entry, sectorIdx, p[written:written+chunk], sectorOffset)
 		if !cached {
-			// La cache è stata spenta mentre scrivevamo: il resto va diretto.
-			n, err := file.WriteAt(p[written:], off+int64(written))
-			return written + n, err
+			return written, nil
 		}
 		if stored {
 			written += chunk
@@ -1195,12 +1249,8 @@ func (mf *ManagedFile) ensureSector(file *os.File, idx int64) (*sectorEntry, err
 	defer mf.cacheMu.Unlock()
 	entry, ok := mf.sectors[uint64(idx)]
 	if !ok {
-		if mf.sectors == nil {
-			mf.sectors = make(map[uint64]*sectorEntry)
-		}
 		entry = &sectorEntry{data: make([]byte, mf.sectorSize)}
-		mf.sectors[uint64(idx)] = entry
-		mf.evictIfNeeded(uint64(idx))
+		mf.admitSector(uint64(idx), entry)
 	}
 	atomic.StoreInt64(&entry.lastAccess, time.Now().UnixNano())
 	return entry, nil
@@ -1228,9 +1278,6 @@ func (mf *ManagedFile) getSector(file *os.File, idx int64) (*sectorEntry, error)
 		mf.recordRead(time.Unix(0, ts))
 		return entry, nil
 	}
-	if mf.sectors == nil {
-		mf.sectors = make(map[uint64]*sectorEntry)
-	}
 	data := make([]byte, mf.sectorSize)
 	n, err := file.ReadAt(data, int64(idx)*mf.sectorSize)
 	if err != nil && err != io.EOF {
@@ -1250,11 +1297,21 @@ func (mf *ManagedFile) getSector(file *os.File, idx int64) (*sectorEntry, error)
 	ts := time.Now().UnixNano()
 	atomic.StoreInt64(&entry.lastAccess, ts)
 	entry.readHits = 1
-	mf.sectors[key] = entry
-	mf.evictIfNeeded(key)
+	mf.admitSector(key, entry)
 	mf.cacheMu.Unlock()
 	mf.recordRead(time.Unix(0, ts))
 	return entry, err
+}
+
+// admitSector mette un settore in cache, se è ancora accesa. A cache spenta le
+// scritture vanno su disco senza passare di qui: un settore rimasto nella mappa
+// tornerebbe vecchio alla riaccensione. Il chiamante tiene cacheMu.
+func (mf *ManagedFile) admitSector(key uint64, entry *sectorEntry) {
+	if !mf.cacheEnabled.Load() || mf.sectors == nil {
+		return
+	}
+	mf.sectors[key] = entry
+	mf.evictIfNeeded(key)
 }
 
 // evictIfNeeded riporta la cache sotto il tetto. keep è il settore appena
@@ -1474,15 +1531,72 @@ func (mf *ManagedFile) Close() {
 	mf.forceCloseHandle()
 }
 
+// persist porta il file su disco con fsync e dice se ci è riuscito. Flush tace
+// sugli errori: chi sta per cancellare l'unica altra copia dei dati deve sapere.
+func (mf *ManagedFile) persist() error {
+	mf.flushRemainingSectors()
+	mf.cacheMu.RLock()
+	dirty := 0
+	for _, entry := range mf.sectors {
+		if entry.dirty {
+			dirty++
+		}
+	}
+	mf.cacheMu.RUnlock()
+	if dirty > 0 {
+		return fmt.Errorf("%s: %d sectors not written", mf.path, dirty)
+	}
+	file, lease, err := mf.acquireHandle()
+	if err != nil {
+		return err
+	}
+	defer lease.release()
+	return file.Sync()
+}
+
+// discard abbandona il file senza scaricarlo, perché sta per essere cancellato
+// o lo è già. Un flush rimasto in coda lo riaprirebbe con O_CREATE, facendo
+// ricomparire un file morto o scrivendo un settore vecchio dentro quello nuovo
+// che nel frattempo ne ha preso il nome: per questo non si riapre più.
+func (mf *ManagedFile) discard() {
+	mf.handleMu.Lock()
+	mf.discarded = true
+	if mf.file != nil {
+		mf.file.Close()
+		mf.file = nil
+		if mf.manager != nil {
+			mf.manager.handleClosed()
+		}
+	}
+	mf.handleMu.Unlock()
+	mf.cacheMu.Lock()
+	mf.cacheEnabled.Store(false)
+	mf.sectors = nil
+	mf.cacheMu.Unlock()
+	if mf.manager != nil {
+		mf.manager.files.CompareAndDelete(mf.path, mf)
+	}
+}
+
+// SetCacheEnabled accende o spegne la cache dei settori. Tiene directMu per tutto
+// il passaggio: spento il flag restano settori da scrivere, e una scrittura
+// diretta arrivata in mezzo verrebbe coperta dalla loro copia più vecchia.
 func (mf *ManagedFile) SetCacheEnabled(enabled bool) {
+	mf.switchCache(enabled)
+	if !enabled {
+		mf.syncHandle()
+	}
+}
+
+func (mf *ManagedFile) switchCache(enabled bool) {
+	mf.directMu.Lock()
+	defer mf.directMu.Unlock()
 	if enabled {
 		if mf.cacheEnabled.Load() {
 			return
 		}
 		mf.cacheMu.Lock()
-		if mf.sectors == nil {
-			mf.sectors = make(map[uint64]*sectorEntry)
-		}
+		mf.sectors = make(map[uint64]*sectorEntry)
 		mf.cacheMu.Unlock()
 		mf.pendingMu.Lock()
 		if mf.pending == nil {
@@ -1495,7 +1609,6 @@ func (mf *ManagedFile) SetCacheEnabled(enabled bool) {
 	}
 
 	if !mf.cacheEnabled.Load() {
-		mf.syncHandle()
 		return
 	}
 	mf.flushDirtySectors()
@@ -1505,7 +1618,6 @@ func (mf *ManagedFile) SetCacheEnabled(enabled bool) {
 	// sotto cacheMu): un secondo passaggio raccoglie quelli scritti durante il
 	// primo, che altrimenti sparirebbero con la mappa.
 	mf.flushRemainingSectors()
-	mf.syncHandle()
 	mf.cacheMu.Lock()
 	mf.sectors = nil
 	mf.cacheMu.Unlock()

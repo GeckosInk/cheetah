@@ -61,7 +61,8 @@ class NoteStore extends CheetahDatabase {
 }
 
 test('cheetah binder round-trip', { skip: ENABLED ? false : 'set CHEETAH_INTEGRATION=1 to run' }, async (t) => {
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cheetah-binder-test-'));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cheetah-binder-test-'));
+    const dataDir = path.join(root, 'data');
     const port = await freePort();
     const server = await startServer({ port, dataDir, graphTermIndex: false, pairIndexBytes: 2 });
     const database = 'binder_test';
@@ -77,7 +78,7 @@ test('cheetah binder round-trip', { skip: ENABLED ? false : 'set CHEETAH_INTEGRA
     t.after(async () => {
         await pool.close();
         await server.stop();
-        fs.rmSync(dataDir, { recursive: true, force: true });
+        fs.rmSync(root, { recursive: true, force: true });
     });
     await pool.connect();
 
@@ -260,6 +261,30 @@ test('cheetah binder round-trip', { skip: ENABLED ? false : 'set CHEETAH_INTEGRA
         });
         assert.equal(configured.loaded, true);
         assert.deepEqual(configured.applied, ['payload_cache_entries', 'graph_cache_sample']);
+    });
+
+    await t.test('a database goes into one file and comes back whole', async () => {
+        await kv.putValue(pool, 'export:probe', 'città');
+        const id = await jobs.submit(pool, admin.buildExportDatabase(database, { file: 'binder_node' }));
+        const exported = admin.parseExport(await jobs.awaitJob(pool, id, { pollIntervalMs: 100, timeoutMs: 30000 }));
+        assert.equal(exported.name, database);
+        assert.ok(exported.bytes > 0 && exported.pairs > 0);
+        await assert.rejects(() => admin.exportDatabase(pool, database, { file: 'binder_node' }), /export_file_exists/);
+        const imported = await admin.importDatabase(pool, 'binder_restored', {
+            file: 'binder_node', settings: { pair_bytes: 2, packed_pair_nodes: false },
+        });
+        assert.equal(imported.source, database);
+        assert.equal(imported.pairs, exported.pairs);
+        assert.equal(imported.values, exported.values);
+        const restored = new CheetahClient({ port, database: 'binder_restored' });
+        try {
+            assert.equal(await kv.getValue(restored, 'export:probe'), 'città');
+            assert.equal((await admin.packPairNodes(restored)).converted, true);
+            assert.equal((await admin.packPairNodes(restored)).converted, false);
+            assert.equal(await kv.getValue(restored, 'export:probe'), 'città');
+        } finally {
+            await restored.close();
+        }
     });
 
     await t.test('a detached reduce runs through the JOB envelope', async () => {

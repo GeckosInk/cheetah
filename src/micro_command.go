@@ -221,6 +221,7 @@ func registerDefaultMicroCommands(registry *microCommandRegistry) {
 	registry.Register("DEL", microDel)
 	registry.Register("GRAPH_CACHE", microGraphCache)
 	registry.Register("JOB", microJobCommand)
+	registry.Register("PAIR_PACK", microPairPack)
 	registry.Register("RECORD", microRecord)
 }
 
@@ -228,20 +229,23 @@ func registerDefaultMicroCommands(registry *microCommandRegistry) {
 // token solo se non contiene "=", così "DEL pairs prefix=ctx:" e
 // "JOB status id=reduce_1" si leggono allo stesso modo.
 func splitMicroArgs(raw string) microArgs {
-	trimmed := strings.TrimSpace(raw)
-	args := microArgs{Params: map[string]string{}}
-	if trimmed == "" {
-		return args
+	target, rest := cutMicroTarget(raw)
+	args := microArgs{Target: target, Rest: rest, Params: map[string]string{}}
+	if rest != "" {
+		args.Params = parseKeyValueArgs(rest)
 	}
+	return args
+}
+
+// cutMicroTarget è la metà economica di splitMicroArgs, per chi deve sapere solo
+// su cosa agisce il comando.
+func cutMicroTarget(raw string) (target, rest string) {
+	trimmed := strings.TrimSpace(raw)
 	first, rest, _ := strings.Cut(trimmed, " ")
 	if strings.Contains(first, "=") {
-		args.Rest = trimmed
-	} else {
-		args.Target = strings.ToLower(first)
-		args.Rest = strings.TrimSpace(rest)
+		return "", trimmed
 	}
-	args.Params = parseKeyValueArgs(args.Rest)
-	return args
+	return strings.ToLower(first), strings.TrimSpace(rest)
 }
 
 // microParseBytes decodifica un valore binario del dialetto micro: "x"+hex,

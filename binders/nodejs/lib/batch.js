@@ -68,6 +68,13 @@ const AUTO_BATCH_EXCLUDED = Object.freeze([
     'CLUSTER_GOSSIP',
     'CLUSTER_MOVE',
     'FORK_ASSIGN',
+    'PAIR_PACK',
+    // Engine-scoped: BATCH runs inside a database and cannot reach them at all.
+    'DB_CONFIG',
+    'DB_CREATE',
+    'DB_EXPORT',
+    'DB_IMPORT',
+    'DB_LIST',
 ]);
 
 const AUTO_BATCH_DEFAULTS = Object.freeze({
