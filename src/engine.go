@@ -348,6 +348,9 @@ func databaseOverrideActions(overrides DatabaseOverrides) (hot []string, reset [
 	if overrides.AdaptivePairIndex != nil {
 		reset = append(reset, "adaptive_pair_index")
 	}
+	if overrides.PackedPairNodes != nil {
+		reset = append(reset, "packed_pair_nodes")
+	}
 	if overrides.PairListMaxBytes != nil {
 		reset = append(reset, "pair_list_max_bytes")
 	}

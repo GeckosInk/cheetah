@@ -44,6 +44,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"math/rand"
 	"os"
@@ -347,6 +348,26 @@ func graphCacheQueryKey(signature string) []byte {
 	return []byte(graphCacheQueryPrefix + signature)
 }
 
+// graphCacheOrigins riduce i semi risolti a ciò che cambia il confronto: quali
+// nodi, con che forza, e quali stanno insieme sotto lo stesso termine. Due nodi
+// chiesti separatamente possono convergere, gli stessi due trovati da un termine
+// solo no. L'ordine in cui i semi sono scritti invece non conta.
+func graphCacheOrigins(resolutions []graphRecallSeedResolution) []string {
+	origins := make([]string, 0, len(resolutions))
+	for _, resolution := range resolutions {
+		if len(resolution.Matches) == 0 {
+			continue
+		}
+		parts := make([]string, 0, len(resolution.Matches))
+		for _, match := range resolution.Matches {
+			parts = append(parts, fmt.Sprintf("%s\x1f%.4f", match.ID, match.Score))
+		}
+		sort.Strings(parts)
+		origins = append(origins, strings.Join(parts, "\x1e"))
+	}
+	return origins
+}
+
 // graphCacheSignature è la firma canonica di un confronto: gli stessi semi nello
 // stesso insieme, con gli stessi parametri che cambiano la risposta, danno la
 // stessa firma indipendentemente dall'ordine in cui sono stati passati.
@@ -361,7 +382,7 @@ func graphCacheSignature(origins []string, opts *graphRecallOptions) string {
 	if opts != nil {
 		fmt.Fprintf(
 			&b,
-			"|p=%.4f|h=%d|d=%s|m=%d|k=%.4f|cd=%.2f|rd=%s|b=%d",
+			"|v=2|p=%.4f|h=%d|d=%s|m=%d|k=%.4f|cd=%.2f|rd=%s|b=%d|l=%d|s=%t",
 			opts.Precision,
 			opts.Hops,
 			opts.Direction,
@@ -370,6 +391,8 @@ func graphCacheSignature(origins []string, opts *graphRecallOptions) string {
 			opts.cacheDecay(),
 			graphRecallDecayProfileToken(opts.relationDecayProfile),
 			opts.BranchLimit,
+			opts.Limit,
+			opts.IncludeSeeds,
 		)
 		if len(opts.TypeFilter) > 0 || len(opts.ScanTypes) > 0 {
 			types := make([]string, 0, len(opts.TypeFilter)+len(opts.ScanTypes))
@@ -568,7 +591,8 @@ type graphCacheStore struct {
 
 	globalBudget     *graphCacheBudget
 	budgetRegistered atomic.Bool
-	entryLocks       [64]sync.Mutex
+	stripes          [64]graphCacheStripe
+	stripeSeed       maphash.Seed
 
 	sweepMu       sync.Mutex
 	sweepCursor   []byte
@@ -591,6 +615,8 @@ func newGraphCacheStore(db *Database, cfg graphCacheConfig) *graphCacheStore {
 		nowFn:  time.Now,
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
+
+		stripeSeed: maphash.MakeSeed(),
 	}
 	return store
 }
@@ -672,9 +698,25 @@ func (store *graphCacheStore) detachGlobalBudget() {
 	store.globalBudget = nil
 }
 
-func (store *graphCacheStore) entryLock(key []byte) *sync.Mutex {
-	sum := sha256.Sum256(key)
-	return &store.entryLocks[int(sum[0])%len(store.entryLocks)]
+// graphCacheStripe serializza le voci che gli cadono addosso e ne trattiene gli
+// aggiornamenti non ancora scritti.
+//
+// Rinforzare una voce o segnare che ha risposto cambia solo dei contatori, ma
+// riscriveva la riga ogni volta: una recall che ritrovava ciò che già sapeva
+// passava più tempo lì che a percorrere il grafo. Ora l'ultima versione resta in
+// memoria ed esce a blocchi. Una voce *nuova* si scrive invece subito, e un
+// crash può costare solo qualche conteggio o una convergenza da ricalcolare.
+type graphCacheStripe struct {
+	sync.Mutex
+	pending map[string]graphCacheEntry
+}
+
+// graphCacheStripePending è quante voci una stripe trattiene prima di scriverle
+// da sé: il maintainer può restare indietro finché la macchina è occupata.
+const graphCacheStripePending = 128
+
+func (store *graphCacheStore) stripe(key []byte) *graphCacheStripe {
+	return &store.stripes[maphash.Bytes(store.stripeSeed, key)%uint64(len(store.stripes))]
 }
 
 // reserveEntrySlot prende insieme il posto locale e quello di processo prima
@@ -853,29 +895,104 @@ func (db *Database) graphCacheBumpEpoch() {
 // --- lettura -----------------------------------------------------------------
 
 func (store *graphCacheStore) read(key []byte) (graphCacheEntry, bool) {
-	payload, found, err := store.db.getPairPayload(key)
-	if err != nil || !found {
-		return graphCacheEntry{}, false
-	}
-	entry, err := decodeGraphCacheEntry(payload)
+	stripe := store.stripe(key)
+	stripe.Lock()
+	defer stripe.Unlock()
+	return store.readLocked(stripe, key)
+}
+
+// readLocked legge la voce corrente. Che esista lo decide sempre la trie: un
+// aggiornamento in attesa per una riga cancellata nel frattempo non la fa
+// tornare in vita.
+func (store *graphCacheStore) readLocked(stripe *graphCacheStripe, key []byte) (graphCacheEntry, bool) {
+	absoluteKey, err := store.db.getPairValue(key)
 	if err != nil {
 		return graphCacheEntry{}, false
 	}
-	return entry, true
+	entry, err := store.entryAtLocked(stripe, key, absoluteKey)
+	return entry, err == nil
 }
 
-func (store *graphCacheStore) write(key []byte, entry *graphCacheEntry) error {
+// entryAtLocked è readLocked quando la chiave assoluta è già nota.
+func (store *graphCacheStore) entryAtLocked(stripe *graphCacheStripe, key []byte, absoluteKey uint64) (graphCacheEntry, error) {
+	if entry, waiting := stripe.pending[string(key)]; waiting {
+		return entry, nil
+	}
+	payload, err := store.db.readValuePayload(absoluteKey)
+	if err != nil {
+		return graphCacheEntry{}, err
+	}
+	return decodeGraphCacheEntry(payload)
+}
+
+// writeLocked porta la voce nella trie; vale per le voci nuove.
+func (store *graphCacheStore) writeLocked(stripe *graphCacheStripe, key []byte, entry *graphCacheEntry) error {
+	delete(stripe.pending, string(key))
 	_, err := store.db.upsertPairPayload(key, entry.encode(), true)
 	return err
 }
 
-// touchUsed segna che la voce ha risposto a qualcuno. È l'unica scrittura fatta
-// in lettura, ed è quella che rende la ricorrenza una misura d'uso e non di
-// scrittura.
-func (store *graphCacheStore) touchUsed(key []byte, entry *graphCacheEntry) {
+// updateLocked aggiorna una voce esistente senza scriverla subito.
+func (store *graphCacheStore) updateLocked(stripe *graphCacheStripe, key []byte, entry graphCacheEntry) {
+	if stripe.pending == nil {
+		stripe.pending = make(map[string]graphCacheEntry)
+	}
+	stripe.pending[string(key)] = entry
+	if len(stripe.pending) >= graphCacheStripePending {
+		store.flushStripeLocked(stripe)
+	}
+}
+
+func (store *graphCacheStore) flushStripeLocked(stripe *graphCacheStripe) {
+	for key, entry := range stripe.pending {
+		if _, err := store.db.getPairValue([]byte(key)); err != nil {
+			continue
+		}
+		if _, err := store.db.upsertPairPayload([]byte(key), entry.encode(), true); err != nil {
+			logErrorf("graph cache: update not written: %v", err)
+		}
+	}
+	clear(stripe.pending)
+}
+
+// flushPending scrive tutto ciò che è in attesa.
+func (store *graphCacheStore) flushPending() {
+	if store == nil {
+		return
+	}
+	for i := range store.stripes {
+		stripe := &store.stripes[i]
+		stripe.Lock()
+		store.flushStripeLocked(stripe)
+		stripe.Unlock()
+	}
+}
+
+// lockAll ferma ogni lettura e scrittura di voci: chi cancella un intero
+// prefisso non deve incrociare un aggiornamento che ha già risolto la riga.
+func (store *graphCacheStore) lockAll() (unlock func()) {
+	for i := range store.stripes {
+		store.stripes[i].Lock()
+	}
+	return func() {
+		for i := range store.stripes {
+			store.stripes[i].Unlock()
+		}
+	}
+}
+
+// touchUsed segna che la voce ha risposto a qualcuno: è ciò che rende la
+// ricorrenza una misura d'uso e non di scrittura.
+func (store *graphCacheStore) touchUsed(key []byte, entry graphCacheEntry) {
+	stripe := store.stripe(key)
+	stripe.Lock()
+	defer stripe.Unlock()
+	if newer, waiting := stripe.pending[string(key)]; waiting {
+		entry = newer
+	}
 	entry.Hits++
 	entry.Used = store.unixNow()
-	_ = store.write(key, entry)
+	store.updateLocked(stripe, key, entry)
 }
 
 // --- ammissione --------------------------------------------------------------
@@ -917,11 +1034,11 @@ func (store *graphCacheStore) observeLink(from string, to string, score float64,
 		return false
 	}
 	key := graphCacheLinkKey(from, to)
-	lock := store.entryLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	stripe := store.stripe(key)
+	stripe.Lock()
+	defer stripe.Unlock()
 	now := store.unixNow()
-	if entry, found := store.read(key); found {
+	if entry, found := store.readLocked(stripe, key); found {
 		entry.Observations++
 		entry.Refreshed = now
 		if score > entry.Score {
@@ -933,9 +1050,7 @@ func (store *graphCacheStore) observeLink(from string, to string, score float64,
 		if sources > entry.Sources {
 			entry.Sources = sources
 		}
-		if err := store.write(key, &entry); err != nil {
-			return false
-		}
+		store.updateLocked(stripe, key, entry)
 		store.metrics.Reinforce.Add(1)
 		return true
 	}
@@ -957,7 +1072,7 @@ func (store *graphCacheStore) observeLink(from string, to string, score float64,
 		Refreshed:    now,
 	}
 	store.invalidateEntrySweep()
-	if err := store.write(key, &entry); err != nil {
+	if err := store.writeLocked(stripe, key, &entry); err != nil {
 		store.cancelEntrySlot()
 		return false
 	}
@@ -982,9 +1097,9 @@ func (store *graphCacheStore) observeCommonAtEpoch(signature string, members []g
 		return false
 	}
 	key := graphCacheQueryKey(signature)
-	lock := store.entryLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	stripe := store.stripe(key)
+	stripe.Lock()
+	defer stripe.Unlock()
 	now := store.unixNow()
 	if len(members) > graphCacheMaxMembers {
 		members = members[:graphCacheMaxMembers]
@@ -995,16 +1110,14 @@ func (store *graphCacheStore) observeCommonAtEpoch(signature string, members []g
 			best = members[i].Score
 		}
 	}
-	if entry, found := store.read(key); found {
+	if entry, found := store.readLocked(stripe, key); found {
 		entry.Observations++
 		entry.Refreshed = now
 		entry.Epoch = epoch
 		entry.Score = best
 		entry.Members = members
 		entry.Sources = len(members)
-		if err := store.write(key, &entry); err != nil {
-			return false
-		}
+		store.updateLocked(stripe, key, entry)
 		store.metrics.Reinforce.Add(1)
 		return true
 	}
@@ -1023,7 +1136,7 @@ func (store *graphCacheStore) observeCommonAtEpoch(signature string, members []g
 		return false
 	}
 	store.invalidateEntrySweep()
-	if err := store.write(key, &entry); err != nil {
+	if err := store.writeLocked(stripe, key, &entry); err != nil {
 		store.cancelEntrySlot()
 		return false
 	}
@@ -1059,13 +1172,16 @@ func (store *graphCacheStore) lookupCommon(signature string, class int) ([]graph
 		store.metrics.Misses.Add(1)
 		return nil, false
 	}
-	store.touchUsed(key, &entry)
+	store.touchUsed(key, entry)
 	store.metrics.Hits.Add(1)
 	if class >= 0 && class < graphCacheClassSlots {
 		store.classes[class].Hits.Add(1)
 	}
 	return entry.Members, true
 }
+
+// graphCacheLinkOverscan è quante voci si leggono per ognuna restituita.
+const graphCacheLinkOverscan = 4
 
 // linksOf legge le scorciatoie note di un nodo. È una scansione di prefisso su
 // `l/<node>/`, quindi costa quanto le voci che esistono davvero per quel nodo —
@@ -1077,31 +1193,51 @@ func (store *graphCacheStore) linksOf(nodeID string, limit int, class int) []gra
 	store.ensureMaintainer()
 	encoded := graphEncodeSegment(nodeID)
 	prefix := []byte(graphCacheLinkPrefix + encoded + "/")
-	out := make([]graphCacheMember, 0, limit)
-
-	results, _, err := store.db.PairScanWithOptions(prefix, limit, nil, true)
+	type candidate struct {
+		key    []byte
+		entry  graphCacheEntry
+		member graphCacheMember
+	}
+	// La scansione dà le voci in ordine di chiave: se ne leggono più di quante
+	// servano per tenere le più forti, e si segna come usata solo chi risponde.
+	results, _, err := store.db.PairScanWithOptions(prefix, limit*graphCacheLinkOverscan, nil, true)
+	found := make([]candidate, 0, len(results))
 	if err == nil {
 		for i := range results {
-			if len(out) >= limit {
-				break
-			}
 			key := results[i].Value
 			peer, ok := graphCacheDecodeLinkPeer(key, encoded)
 			if !ok || peer == nodeID {
 				continue
 			}
-			entry, err := decodeGraphCacheEntryAt(store.db, results[i].Key)
+			stripe := store.stripe(key)
+			stripe.Lock()
+			entry, err := store.entryAtLocked(stripe, key, results[i].Key)
+			stripe.Unlock()
 			if err != nil {
 				continue
 			}
-			store.touchUsed(key, &entry)
-			out = append(out, graphCacheMember{
+			found = append(found, candidate{key, entry, graphCacheMember{
 				ID:       peer,
 				Score:    entry.Score,
 				Distance: entry.Distance,
 				Sources:  entry.Sources,
-			})
+			}})
 		}
+	}
+	sort.Slice(found, func(i, j int) bool {
+		left, right := &found[i].member, &found[j].member
+		if left.Score != right.Score {
+			return left.Score > right.Score
+		}
+		return left.ID < right.ID
+	})
+	if len(found) > limit {
+		found = found[:limit]
+	}
+	out := make([]graphCacheMember, 0, len(found))
+	for i := range found {
+		store.touchUsed(found[i].key, found[i].entry)
+		out = append(out, found[i].member)
 	}
 
 	store.metrics.Lookups.Add(1)
@@ -1116,16 +1252,38 @@ func (store *graphCacheStore) linksOf(nodeID string, limit int, class int) []gra
 	} else {
 		store.metrics.Misses.Add(1)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Score != out[j].Score {
-			return out[i].Score > out[j].Score
-		}
-		return out[i].ID < out[j].ID
-	})
 	return out
 }
 
 // --- scrittura a valle di una recall ------------------------------------------
+
+// discovered dice da quale origine un seme ha raggiunto un nodo e con che forza.
+//
+// La forza è quella del solo cammino: l'attivazione porta con sé quanto il seme
+// assomigliava all'origine, e salvandola intera la recall successiva l'avrebbe
+// scontata due volte. Un cammino che passa da una scorciatoia non è una
+// scoperta: contarlo faceva rinforzare i ricordi da soli, anche dopo che il
+// grafo aveva smesso di dirli.
+func (run *graphRecallRun) discovered(nodeID string, seed string) (string, float64, bool) {
+	path := run.path(nodeID, seed)
+	if len(path) == 0 {
+		return "", 0, false
+	}
+	for i := range path {
+		if path[i].Cached {
+			return "", 0, false
+		}
+	}
+	from := nodeID
+	for range path {
+		from = run.Nodes[from].Traces[seed].Parent
+	}
+	start := run.Nodes[from].Traces[seed].Activation
+	if start <= 0 {
+		return "", 0, false
+	}
+	return from, graphRecallClamp01(run.Nodes[nodeID].Traces[seed].Activation / start), true
+}
 
 // observeRun è il momento in cui una recall paga il suo debito verso la
 // prossima: ciò che ha appena scoperto viene proposto alla cache.
@@ -1133,9 +1291,9 @@ func (store *graphCacheStore) linksOf(nodeID string, limit int, class int) []gra
 // Due scritture diverse, per due domande diverse:
 //
 //   - **i link**: "da questa origine si arriva lì". Ogni sorgente di
-//     un'associazione risale il proprio cammino fino all'origine, e la coppia
-//     (origine, nodo) viene proposta all'ammissione campionaria. È la
-//     scorciatoia che la prossima diffusione userà.
+//     un'associazione risale il proprio cammino fino all'origine (vedi
+//     discovered), e la coppia (origine, nodo) viene proposta all'ammissione
+//     campionaria. È la scorciatoia che la prossima diffusione userà.
 //   - **la convergenza**: "questi semi, messi insieme, hanno in comune questo".
 //     È la memoria del confronto in sé — quella che serve quando tante
 //     informazioni vanno paragonate fra loro per trovarne i punti comuni, e il
@@ -1148,6 +1306,7 @@ func (store *graphCacheStore) observeRun(
 	associations []graphRecallAssociation,
 	opts *graphRecallOptions,
 	signature string,
+	epoch uint64,
 ) (int, int) {
 	if store == nil || run == nil || opts == nil {
 		return 0, 0
@@ -1156,33 +1315,33 @@ func (store *graphCacheStore) observeRun(
 
 	links := 0
 	budget := opts.CacheLimit
-	for i := range associations {
-		if budget <= 0 {
-			break
-		}
-		association := &associations[i]
-		// Un nodo che è già un'origine non è una scorciatoia verso niente.
-		if _, isOrigin := run.Origins[association.ID]; isOrigin {
-			continue
-		}
-		for _, source := range association.Sources {
-			if budget <= 0 {
-				break
-			}
-			path := run.path(association.ID, source.Seed)
-			if len(path) == 0 {
+	// Prima i legami lontani, che sono quelli costati qualcosa: un vicino
+	// diretto lo ritrova il grafo da solo, e in una recall larga i vicini
+	// sono i più forti e consumavano tutto il posto.
+	for _, distant := range []bool{true, false} {
+		for i := range associations {
+			association := &associations[i]
+			// Un nodo che è già un'origine non è una scorciatoia verso niente.
+			if _, isOrigin := run.Origins[association.ID]; isOrigin {
 				continue
 			}
-			budget--
-			if store.observeLink(
-				path[0].From,
-				association.ID,
-				source.Activation,
-				association.Distance,
-				association.SourceCount,
-				opts.class,
-			) {
-				links++
+			node := run.Nodes[association.ID]
+			for _, source := range association.Sources {
+				if budget <= 0 {
+					break
+				}
+				trace := node.Traces[source.Seed]
+				if (trace.Depth > 1) != distant {
+					continue
+				}
+				from, strength, ok := run.discovered(association.ID, source.Seed)
+				if !ok {
+					continue
+				}
+				budget--
+				if store.observeLink(from, association.ID, strength, trace.Depth, association.SourceCount, opts.class) {
+					links++
+				}
 			}
 		}
 	}
@@ -1210,19 +1369,11 @@ func (store *graphCacheStore) observeRun(
 		// Si scrive anche con zero membri: "questi semi non hanno niente in
 		// comune" è una risposta costata quanto le altre, e ricalcolarla ogni
 		// volta è esattamente lo spreco che la cache esiste per togliere.
-		if store.observeCommon(signature, members, opts.class) {
+		if store.observeCommonAtEpoch(signature, members, opts.class, epoch) {
 			common = len(members)
 		}
 	}
 	return links, common
-}
-
-func decodeGraphCacheEntryAt(db *Database, absoluteKey uint64) (graphCacheEntry, error) {
-	payload, err := db.readValuePayload(absoluteKey)
-	if err != nil {
-		return graphCacheEntry{}, err
-	}
-	return decodeGraphCacheEntry(payload)
 }
 
 // graphCacheDecodeLinkPeer estrae la destinazione da una chiave `l/<from>/<to>`,
@@ -1316,37 +1467,8 @@ func (store *graphCacheStore) sweep(page int, age bool) (graphCacheSweepResult, 
 		if !strings.HasPrefix(rawKey, graphCacheLinkPrefix) && !strings.HasPrefix(rawKey, graphCacheQueryPrefix) {
 			continue
 		}
-		entry, err := decodeGraphCacheEntryAt(store.db, results[i].Key)
-		if err != nil {
-			// Un record illeggibile è spazzatura di un formato precedente: si
-			// toglie invece di tenerlo per sempre.
-			if _, delErr := store.db.deletePairAndPayload(key); delErr == nil {
-				result.Pruned++
-				store.adjustEntries(-1, false)
-			}
-			continue
-		}
-		result.Visited++
-		if entry.utility(now, halfLife) < threshold {
-			if _, delErr := store.db.deletePairAndPayload(key); delErr == nil {
-				result.Pruned++
-				store.adjustEntries(-1, false)
-			}
-			continue
-		}
-		pageEntries++
-		if age {
-			// Compressione: i contatori si dimezzano. La riga resta, la sua
-			// storia si accorcia — così i numeri non crescono senza fine e una
-			// voce vecchia e famosa non batte per sempre una nuova e utile.
-			entry.Hits /= 2
-			entry.Observations /= 2
-			if entry.Hits == 0 && entry.Observations == 0 {
-				entry.Observations = 1
-			}
-			if err := store.write(key, &entry); err == nil {
-				result.Aged++
-			}
+		if store.sweepEntry(key, results[i].Key, threshold, now, halfLife, age, &result) {
+			pageEntries++
 		}
 	}
 
@@ -1374,6 +1496,47 @@ func (store *graphCacheStore) sweep(page int, age bool) (graphCacheSweepResult, 
 	store.metrics.Aged.Add(uint64(result.Aged))
 	store.metrics.Sweeps.Add(1)
 	return result, nil
+}
+
+// sweepEntry giudica una voce e dice se resta. La riga si ricontrolla sotto il
+// lock della sua stripe: fra la scansione e qui può essere stata cancellata, e
+// la sua chiave assoluta può essere già di qualcun altro.
+func (store *graphCacheStore) sweepEntry(key []byte, absoluteKey uint64, threshold float64, now uint32, halfLife float64, age bool, result *graphCacheSweepResult) bool {
+	stripe := store.stripe(key)
+	stripe.Lock()
+	defer stripe.Unlock()
+	if current, err := store.db.getPairValue(key); err != nil || current != absoluteKey {
+		return false
+	}
+	entry, err := store.entryAtLocked(stripe, key, absoluteKey)
+	// Un record illeggibile è spazzatura di un formato precedente: si toglie
+	// invece di tenerlo per sempre.
+	unreadable := err != nil
+	if !unreadable {
+		result.Visited++
+	}
+	if unreadable || entry.utility(now, halfLife) < threshold {
+		delete(stripe.pending, string(key))
+		if deleted, err := store.db.deletePairAndPayload(key); err == nil && deleted {
+			result.Pruned++
+			store.adjustEntries(-1, false)
+		}
+		return false
+	}
+	if age {
+		// Compressione: i contatori si dimezzano. La riga resta, la sua storia
+		// si accorcia — così i numeri non crescono senza fine e una voce vecchia
+		// e famosa non batte per sempre una nuova e utile.
+		entry.Hits /= 2
+		entry.Observations /= 2
+		if entry.Hits == 0 && entry.Observations == 0 {
+			entry.Observations = 1
+		}
+		if err := store.writeLocked(stripe, key, &entry); err == nil {
+			result.Aged++
+		}
+	}
+	return true
 }
 
 // countEntries riconta le voci vive. Serve allo stato quando l'operatore vuole
@@ -1488,6 +1651,7 @@ func (store *graphCacheStore) maintain() {
 			if page < 1 {
 				page = 1
 			}
+			store.flushPending()
 			result, err := store.sweep(page, false)
 			switch {
 			case err != nil:
@@ -1540,13 +1704,13 @@ func (store *graphCacheStore) CloseAndWait() {
 	store.stopOnce.Do(func() {
 		close(store.stop)
 	})
-	if !store.started.Load() {
-		return
+	if store.started.Load() {
+		select {
+		case <-store.done:
+		case <-time.After(graphCacheShutdownTimeout):
+		}
 	}
-	select {
-	case <-store.done:
-	case <-time.After(graphCacheShutdownTimeout):
-	}
+	store.flushPending()
 }
 
 func minInt(left int, right int) int {

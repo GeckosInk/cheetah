@@ -2,11 +2,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -578,27 +581,44 @@ type pairTableTracker interface {
 	OnPairTableClose(*PairTable)
 }
 
+// pairNodeEnv è ciò che tutti i nodi di un database hanno in comune.
+type pairNodeEnv struct {
+	manager *FileManager
+	tracker pairTableTracker
+	dir     string
+	opts    ManagedFileOptions
+	// pack è il contenitore condiviso; nil quando ogni nodo ha il suo file.
+	pack  *pairPackStore
+	views *pairViewCache
+}
+
+func (e *pairNodeEnv) nodePath(id uint32) string {
+	return filepath.Join(e.dir, strconv.FormatUint(uint64(id), 16)+".table")
+}
+
 type PairTable struct {
-	id       uint32
-	path     string
-	manager  *FileManager
-	tracker  pairTableTracker
-	opts     ManagedFileOptions
-	fileMu   sync.Mutex
-	file     *ManagedFile
-	mu       sync.RWMutex
-	span     int // dense capacity = codec branchCount (logical branch space)
-	lastUsed atomic.Int64
+	id     uint32
+	env    *pairNodeEnv
+	fileMu sync.Mutex
+	file   *ManagedFile
+	mu     sync.RWMutex
+	span   int // dense capacity = codec branchCount (logical branch space)
 	// lruTouched è l'ultimo spostamento nell'LRU di pairTableCache (vedi Touch).
 	lruTouched atomic.Int64
+
+	// view è il contenuto del nodo in memoria (pair_view.go); nil = da leggere.
+	view       atomic.Pointer[pairNodeView]
+	viewBytes  int64       // quota addebitata a pairViewCache, protetta da mu
+	referenced atomic.Bool // letto dopo l'ultimo giro di sfratto
 
 	// Adaptive container state (protected by mu). A node stores its entries as a
 	// sorted, binary-searched LIST while sparse and densifies into a direct-mapped
 	// array once populated. keyWidth is the number of bytes used to store a branch
 	// index inside a LIST record; count is the number of populated entries.
 	// listEligible is set when adaptive indexing is on AND the node's dense form
-	// would exceed the byte budget. It is the single switch that decides whether
-	// this node may ever use the LIST container.
+	// would exceed the byte budget (or the node lives in the shared pack, where a
+	// list always wins). It is the single switch that decides whether this node
+	// may ever use the LIST container.
 	listEligible bool
 	keyWidth     int
 	listMaxBytes int
@@ -608,6 +628,14 @@ type PairTable struct {
 	listMaxFillPercent int
 	mode               uint8
 	count              uint32
+
+	// Posizione nel contenitore condiviso (protetta da mu): classe e slot di
+	// crescita. loaded dice che mode/count/class/slot sono stati letti; removed
+	// che il nodo è stato cancellato e chi lo tiene ancora deve vederlo vuoto.
+	class   uint8
+	slot    uint32
+	loaded  bool
+	removed bool
 }
 
 // branchKeyWidth returns the number of bytes needed to store the largest branch
@@ -640,78 +668,83 @@ func putBranchKeyBytes(b []byte, width int, v uint32) {
 	}
 }
 
-func NewPairTable(manager *FileManager, tracker pairTableTracker, tableID uint32, path string, branchCount int, adaptive bool, listMaxBytes int, listMaxFillPercent int) (*PairTable, error) {
+func NewPairTable(env *pairNodeEnv, tableID uint32, branchCount int, adaptive bool, listMaxBytes int, listMaxFillPercent int) (*PairTable, error) {
 	if listMaxBytes <= 0 {
 		listMaxBytes = defaultPairListMaxBytes
 	}
-	denseBytes := int64(PairHeaderSize) + int64(branchCount)*int64(PairEntrySize)
-
-	// The LIST container only pays off when the dense array would exceed the byte
-	// budget. A 1-byte-stride node is 2,828 B — already inside a single 4 KiB
-	// filesystem block — so listing it saves no space and only adds search cost;
-	// such nodes are dense from creation. Effectively this scopes LIST mode to
-	// wide (2-byte-stride) nodes.
-	listEligible := adaptive && denseBytes > int64(listMaxBytes)
-
-	// Only nodes that start dense reserve the array up front; LIST nodes grow on
-	// demand.
-	var prealloc int64
-	if !listEligible {
-		prealloc = denseBytes
+	table := &PairTable{
+		id:                 tableID,
+		env:                env,
+		span:               branchCount,
+		listEligible:       pairListEligible(branchCount, adaptive, listMaxBytes) || env.pack != nil,
+		keyWidth:           branchKeyWidth(branchCount),
+		listMaxBytes:       listMaxBytes,
+		listMaxFillPercent: listMaxFillPercent,
 	}
+	if env.pack != nil {
+		// Un nodo del contenitore si legge al primo uso: crearlo non tocca il
+		// disco, quindi non c'è niente da fare sotto il lock del database.
+		return table, nil
+	}
+	file, err := NewManagedFile(env.manager, env.nodePath(tableID), env.opts)
+	if err != nil {
+		return nil, err
+	}
+	table.file = file
+	if file.Created() {
+		// Appena creato: non c'è intestazione da leggere, e la lettura
+		// costerebbe un IO su un file di soli zeri.
+		table.setDefaultModeLocked()
+	} else if err := table.loadHeader(file); err != nil {
+		file.Close()
+		return nil, err
+	}
+	table.loaded = true
+	if env.tracker != nil {
+		env.tracker.OnPairTableOpen(table)
+	}
+	return table, nil
+}
+
+func pairDenseFileBytes(branchCount int) int64 {
+	return int64(PairHeaderSize) + int64(branchCount)*int64(PairEntrySize)
+}
+
+// pairListEligible: the LIST container only pays off when the dense array would
+// exceed the byte budget. A 1-byte-stride node is 2,828 B — already inside a
+// single 4 KiB filesystem block — so in a file of its own listing it saves no
+// space and only adds search cost; such nodes are dense from creation.
+// Effectively this scopes LIST mode to wide (2-byte-stride) nodes.
+func pairListEligible(branchCount int, adaptive bool, listMaxBytes int) bool {
+	return adaptive && pairDenseFileBytes(branchCount) > int64(listMaxBytes)
+}
+
+// pairNodeFileOptions sono le opzioni di un nodo con file proprio. Only nodes
+// that start dense reserve the array up front; LIST nodes grow on demand.
+func pairNodeFileOptions(branchCount int, listEligible bool) ManagedFileOptions {
 	opts := ManagedFileOptions{
-		PreallocateSize:  prealloc,
 		CacheEnabled:     true,
 		FlushInterval:    25 * time.Millisecond,
 		SectorSize:       defaultSectorSize,
 		MaxCachedSectors: 128,
 	}
-	file, err := NewManagedFile(manager, path, opts)
-	if err != nil {
-		return nil, err
+	if !listEligible {
+		opts.PreallocateSize = pairDenseFileBytes(branchCount)
 	}
-	table := &PairTable{
-		id:                 tableID,
-		path:               path,
-		manager:            manager,
-		tracker:            tracker,
-		opts:               opts,
-		file:               file,
-		span:               branchCount,
-		listEligible:       listEligible,
-		keyWidth:           branchKeyWidth(branchCount),
-		listMaxBytes:       listMaxBytes,
-		listMaxFillPercent: listMaxFillPercent,
-	}
-	if err := table.loadHeader(file); err != nil {
-		file.Close()
-		return nil, err
-	}
-	table.touch()
-	if tracker != nil {
-		tracker.OnPairTableOpen(table)
-	}
-	return table, nil
+	return opts
 }
 
-// loadHeader reads the self-describing node header once at open time. The
+// loadHeader reads the self-describing node header, normally once at open time. The
 // in-memory mode/count then persist across fd eviction/reopen (only the backing
 // *ManagedFile is released, never this struct). A file with no valid header
 // (freshly created, possibly zero-preallocated) is treated as an empty node in
 // the database's default mode; the header is materialised on the first write.
 func (t *PairTable) loadHeader(file *ManagedFile) error {
-	if file.Created() {
-		// Appena creato: non c'è intestazione da leggere, e la lettura
-		// costerebbe un IO su un file di soli zeri.
-		t.setDefaultModeLocked()
-		return nil
-	}
 	hdr := make([]byte, PairHeaderSize)
-	n, err := file.ReadAt(hdr, 0)
-	if err != nil && err != io.EOF {
+	if err := file.readThrough(hdr, 0); err != nil {
 		return err
 	}
-	if n >= PairHeaderSize && string(hdr[0:4]) == PairFileMagic {
+	if string(hdr[0:4]) == PairFileMagic {
 		t.mode = hdr[5]
 		if kw := int(hdr[6]); kw > 0 {
 			t.keyWidth = kw
@@ -732,15 +765,14 @@ func (t *PairTable) setDefaultModeLocked() {
 	t.count = 0
 }
 
-func (t *PairTable) writeHeaderLocked(file *ManagedFile) error {
-	hdr := make([]byte, PairHeaderSize)
+func (t *PairTable) encodeHeaderLocked(count uint32) []byte {
+	hdr := make([]byte, PairHeaderSize, PairHeaderSize+defaultPairListMaxBytes/4)
 	copy(hdr[0:4], PairFileMagic)
 	hdr[4] = PairFormatVersion
 	hdr[5] = t.mode
 	hdr[6] = byte(t.keyWidth)
-	binary.BigEndian.PutUint32(hdr[8:12], t.count)
-	_, err := file.WriteAt(hdr, 0)
-	return err
+	binary.BigEndian.PutUint32(hdr[8:12], count)
+	return hdr
 }
 
 // listCapacityLocked is the entry count at which a LIST node densifies. The byte
@@ -754,90 +786,25 @@ func (t *PairTable) listCapacityLocked() int {
 			capv = byFill
 		}
 	}
+	if t.env.pack != nil {
+		largest := pairPackBodyCapacity(pairPackClassLarge) / recSize
+		if t.span <= largest {
+			// Tutti i rami possibili entrano in uno slot: un nodo a stride 1
+			// non ha mai motivo di prendersi un file.
+			return t.span
+		}
+		if capv > largest {
+			capv = largest
+		}
+	}
 	if capv < 1 {
 		capv = 1
 	}
 	return capv
 }
 
-func (t *PairTable) listSearchLocked(body []byte, target uint32) (int, bool) {
-	recSize := t.keyWidth + PairEntrySize
-	lo, hi := 0, int(t.count)
-	for lo < hi {
-		mid := (lo + hi) >> 1
-		k := decodeBranchKeyBytes(body[mid*recSize:], t.keyWidth)
-		switch {
-		case k == target:
-			return mid, true
-		case k < target:
-			lo = mid + 1
-		default:
-			hi = mid
-		}
-	}
-	return lo, false
-}
-
-func (t *PairTable) readListBodyLocked(file *ManagedFile) ([]byte, error) {
-	if t.count == 0 {
-		return nil, nil
-	}
-	recSize := t.keyWidth + PairEntrySize
-	body := make([]byte, int(t.count)*recSize)
-	if err := readSpanTolerant(file, body, PairHeaderSize); err != nil {
-		return nil, err
-	}
-	return body, nil
-}
-
 func denseOffset(index uint32) int64 {
 	return int64(PairHeaderSize) + int64(index)*int64(PairEntrySize)
-}
-
-// readSpanTolerant fills buf from off, issuing one read per sector.
-//
-// A dense node file is sparse: only slots that were actually written are
-// materialised, so the span contains holes. ManagedFile.ReadAt stops at the
-// first sector that lies entirely past the physical EOF, which would silently
-// truncate a single bulk read and hide every entry beyond the first hole.
-// Reading sector by sector and tolerating io.EOF leaves unwritten regions zeroed
-// while still picking up data that lives past a hole (including sectors that are
-// only in the dirty write cache).
-func readSpanTolerant(file *ManagedFile, buf []byte, off int64) error {
-	const sector = int64(defaultSectorSize)
-	pos := 0
-	for pos < len(buf) {
-		abs := off + int64(pos)
-		room := int(sector - (abs % sector))
-		if room > len(buf)-pos {
-			room = len(buf) - pos
-		}
-		if _, err := file.ReadAt(buf[pos:pos+room], abs); err != nil && err != io.EOF {
-			return err
-		}
-		pos += room
-	}
-	return nil
-}
-
-func (t *PairTable) readDenseEntryLocked(file *ManagedFile, index uint32) ([]byte, error) {
-	entry := make([]byte, PairEntrySize)
-	if _, err := file.ReadAt(entry, denseOffset(index)); err != nil && err != io.EOF {
-		return nil, err
-	}
-	return entry, nil
-}
-
-func (t *PairTable) writeDenseEntryLocked(file *ManagedFile, index uint32, entry []byte) error {
-	_, err := file.WriteAt(entry[:PairEntrySize], denseOffset(index))
-	return err
-}
-
-func (t *PairTable) touch() {
-	if t == nil {
-		return
-	}
-	t.lastUsed.Store(coarseNowNanos())
 }
 
 func (t *PairTable) ensureFile() (*ManagedFile, error) {
@@ -847,311 +814,530 @@ func (t *PairTable) ensureFile() (*ManagedFile, error) {
 	t.fileMu.Lock()
 	defer t.fileMu.Unlock()
 	if t.file != nil {
-		t.touch()
 		return t.file, nil
 	}
-	file, err := NewManagedFile(t.manager, t.path, t.opts)
+	file, err := NewManagedFile(t.env.manager, t.env.nodePath(t.id), t.env.opts)
 	if err != nil {
 		return nil, err
 	}
 	t.file = file
-	t.touch()
-	if t.tracker != nil {
-		t.tracker.OnPairTableOpen(t)
+	if t.env.tracker != nil {
+		t.env.tracker.OnPairTableOpen(t)
 	}
 	return t.file, nil
 }
 
+// ReleaseFile chiude il file del nodo. La vista in memoria resta valida: un
+// nodo sfrattato per i descrittori si continua a leggere senza riaprirlo.
 func (t *PairTable) ReleaseFile() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.releaseFileLocked()
+}
+
+// tryReleaseFile è ReleaseFile senza attesa, per lo sfratto: chi apre un file
+// tiene già il lock del proprio nodo, e due aperture che si sfrattassero a
+// vicenda con lock bloccanti si aspetterebbero per sempre.
+func (t *PairTable) tryReleaseFile() bool {
+	if !t.mu.TryLock() {
+		return false
+	}
+	defer t.mu.Unlock()
+	if !t.fileMu.TryLock() {
+		return false
+	}
+	t.fileMu.Unlock()
+	t.releaseFileLocked()
+	return true
+}
+
+func (t *PairTable) releaseFileLocked() {
 	t.fileMu.Lock()
+	defer t.fileMu.Unlock()
 	if t.file != nil {
 		t.file.Close()
 		t.file = nil
-		if t.tracker != nil {
-			t.tracker.OnPairTableClose(t)
+		if t.env.tracker != nil {
+			t.env.tracker.OnPairTableClose(t)
 		}
 	}
-	t.fileMu.Unlock()
 }
 
-// ReadEntry returns the 11-byte entry for a branch index. A missing/empty branch
-// yields a zero-filled entry (never io.EOF), matching the legacy dense semantics
-// callers rely on.
-func (t *PairTable) ReadEntry(branchIndex uint32) ([]byte, error) {
-	file, err := t.ensureFile()
+// snapshot restituisce la vista corrente del nodo, leggendola se serve.
+func (t *PairTable) snapshot() (*pairNodeView, error) {
+	if v := t.view.Load(); v != nil {
+		// Si scrive solo se cambia: su un nodo caldo una store a ogni lettura
+		// farebbe rimbalzare la linea di cache fra tutti i core.
+		if !t.referenced.Load() {
+			t.referenced.Store(true)
+		}
+		return v, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.loadViewLocked()
+}
+
+func (t *PairTable) loadViewLocked() (*pairNodeView, error) {
+	if v := t.view.Load(); v != nil {
+		return v, nil
+	}
+	if t.removed {
+		return &pairNodeView{keyWidth: t.keyWidth}, nil
+	}
+	if t.env.pack != nil && !(t.loaded && t.mode == PairModeDense) {
+		header, body, err := t.env.pack.load(t.id)
+		if err != nil {
+			return nil, err
+		}
+		if header.class != pairPackClassDense {
+			if header.keyWidth != 0 {
+				t.keyWidth = int(header.keyWidth)
+			}
+			t.mode, t.count = PairModeList, header.count
+			t.class, t.slot, t.loaded = header.class, header.slot, true
+			view := &pairNodeView{keyWidth: t.keyWidth, body: body}
+			t.publishLocked(view)
+			return view, nil
+		}
+		file, err := t.ensureFile()
+		if err != nil {
+			return nil, err
+		}
+		if err := t.loadHeader(file); err != nil {
+			return nil, err
+		}
+		t.mode, t.class, t.slot, t.loaded = PairModeDense, pairPackClassPrimary, 0, true
+	}
+	if !t.loaded {
+		file, err := t.ensureFile()
+		if err != nil {
+			return nil, err
+		}
+		if err := t.loadHeader(file); err != nil {
+			return nil, err
+		}
+		t.loaded = true
+	}
+	if t.mode == PairModeDense {
+		view := newPairDenseView(t.span)
+		t.publishLocked(view)
+		return view, nil
+	}
+	view := &pairNodeView{keyWidth: t.keyWidth}
+	if t.count > 0 {
+		file, err := t.ensureFile()
+		if err != nil {
+			return nil, err
+		}
+		view.body = make([]byte, int(t.count)*(t.keyWidth+PairEntrySize))
+		if err := file.readThrough(view.body, PairHeaderSize); err != nil {
+			return nil, err
+		}
+	}
+	t.publishLocked(view)
+	return view, nil
+}
+
+// publishLocked rende visibile una vista e ne addebita la dimensione.
+func (t *PairTable) publishLocked(view *pairNodeView) {
+	t.view.Store(view)
+	t.referenced.Store(true)
+	t.accountLocked(view.size())
+}
+
+func (t *PairTable) accountLocked(size int64) {
+	delta := size - t.viewBytes
+	t.viewBytes = size
+	if delta != 0 {
+		t.env.views.charge(delta)
+	}
+}
+
+// dropView scarta la copia in memoria se nessuno sta lavorando sul nodo.
+func (t *PairTable) dropView() {
+	if !t.mu.TryLock() {
+		return
+	}
+	defer t.mu.Unlock()
+	t.view.Store(nil)
+	t.accountLocked(0)
+}
+
+// densePage restituisce un tratto di un nodo DENSE, leggendolo se manca.
+func (t *PairTable) densePage(view *pairNodeView, at int) (*pairDensePage, error) {
+	if page := view.pages[at].Load(); page != nil {
+		return page, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.densePageLocked(view, at)
+}
+
+func (t *PairTable) densePageLocked(view *pairNodeView, at int) (*pairDensePage, error) {
+	if page := view.pages[at].Load(); page != nil {
+		return page, nil
+	}
+	page := emptyPairDensePage
+	if !t.removed {
+		file, err := t.ensureFile()
+		if err != nil {
+			return nil, err
+		}
+		// L'ultima pagina può sporgere oltre lo span: lì il file è vuoto e si
+		// legge zero.
+		fresh := new(pairDensePage)
+		if err := file.readThrough(fresh[:], denseOffset(uint32(at)<<pairDensePageShift)); err != nil {
+			return nil, err
+		}
+		if *fresh != *emptyPairDensePage {
+			page = fresh
+		}
+	}
+	view.pages[at].Store(page)
+	if page != emptyPairDensePage && t.view.Load() == view {
+		t.accountLocked(t.viewBytes + pairDensePageBytes)
+	}
+	return page, nil
+}
+
+// sharedEntry restituisce l'entry di un ramo senza copiarla: punta nella vista
+// condivisa e non va modificata. Un ramo assente è un'entry di zeri.
+func (t *PairTable) sharedEntry(branchIndex uint32) ([]byte, error) {
+	view, err := t.snapshot()
 	if err != nil {
 		return nil, err
 	}
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	if t.mode == PairModeDense {
-		return t.readDenseEntryLocked(file, branchIndex)
-	}
-	entry := make([]byte, PairEntrySize)
-	if t.count == 0 {
-		return entry, nil
-	}
-	// Il corpo serve solo alla ricerca binaria e non esce da qui: un buffer
-	// in prestito evita un'allocazione fino a 4 KiB per ogni lettura puntuale
-	// di un nodo LIST.
-	recSize := t.keyWidth + PairEntrySize
-	buf := listBodyPool.Get().(*[]byte)
-	defer listBodyPool.Put(buf)
-	need := int(t.count) * recSize
-	if cap(*buf) < need {
-		*buf = make([]byte, need)
-	}
-	body := (*buf)[:need]
-	if err := readSpanTolerant(file, body, PairHeaderSize); err != nil {
-		return nil, err
-	}
-	if pos, found := t.listSearchLocked(body, branchIndex); found {
-		copy(entry, body[pos*recSize+t.keyWidth:pos*recSize+recSize])
-	}
-	return entry, nil
+	return t.viewEntry(view, branchIndex)
 }
 
-var listBodyPool = sync.Pool{New: func() any {
-	b := make([]byte, 0, defaultPairListMaxBytes+64)
-	return &b
-}}
+func (t *PairTable) viewEntry(view *pairNodeView, branchIndex uint32) ([]byte, error) {
+	if view.dense() {
+		at := int(branchIndex >> pairDensePageShift)
+		if at >= len(view.pages) {
+			return emptyPairEntry, nil
+		}
+		page, err := t.densePage(view, at)
+		if err != nil {
+			return nil, err
+		}
+		return densePageEntry(page, branchIndex), nil
+	}
+	if pos, found := view.search(branchIndex); found {
+		_, entry := view.record(pos)
+		return entry, nil
+	}
+	return emptyPairEntry, nil
+}
+
+// ReadEntry returns the 11-byte entry for a branch index, as a copy the caller
+// owns. A missing/empty branch yields a zero-filled entry (never io.EOF),
+// matching the legacy dense semantics callers rely on.
+func (t *PairTable) ReadEntry(branchIndex uint32) ([]byte, error) {
+	entry, err := t.sharedEntry(branchIndex)
+	if err != nil {
+		return nil, err
+	}
+	return append(make([]byte, 0, PairEntrySize), entry...), nil
+}
 
 func (t *PairTable) WriteEntry(branchIndex uint32, entry []byte) error {
 	if len(entry) < PairEntrySize {
 		return fmt.Errorf("pair entry too short: %d", len(entry))
 	}
+	if int(branchIndex) >= t.span {
+		return fmt.Errorf("pair branch out of range: %d", branchIndex)
+	}
+	entry = entry[:PairEntrySize]
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.removed {
+		return fmt.Errorf("pair table %d was deleted", t.id)
+	}
+	view, err := t.loadViewLocked()
+	if err != nil {
+		return err
+	}
+	if view.dense() {
+		err = t.writeDenseLocked(view, branchIndex, entry)
+	} else {
+		err = t.writeListLocked(view, branchIndex, entry)
+	}
+	if err != nil {
+		// Il file può essere a metà strada: la prossima lettura riparte da lì
+		// invece che da una vista di cui non siamo più sicuri.
+		t.view.Store(nil)
+		t.loaded = false
+		t.accountLocked(0)
+	}
+	return err
+}
+
+func (t *PairTable) writeDenseLocked(view *pairNodeView, index uint32, entry []byte) error {
+	at := int(index >> pairDensePageShift)
+	page, err := t.densePageLocked(view, at)
+	if err != nil {
+		return err
+	}
+	old := densePageEntry(page, index)
+	if bytes.Equal(old, entry) {
+		return nil
+	}
 	file, err := t.ensureFile()
 	if err != nil {
 		return err
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.mode == PairModeDense {
-		return t.writeDenseLocked(file, branchIndex, entry)
-	}
-	return t.writeListLocked(file, branchIndex, entry)
-}
-
-func (t *PairTable) writeDenseLocked(file *ManagedFile, index uint32, entry []byte) error {
-	old, err := t.readDenseEntryLocked(file, index)
-	if err != nil {
+	if _, err := file.WriteAt(entry, denseOffset(index)); err != nil {
 		return err
 	}
-	if err := t.writeDenseEntryLocked(file, index, entry); err != nil {
-		return err
+	count := t.count
+	if entryIsEmpty(old) && !entryIsEmpty(entry) {
+		count++
+	} else if !entryIsEmpty(old) && entryIsEmpty(entry) && count > 0 {
+		count--
 	}
-	wasEmpty := entryIsEmpty(old)
-	nowEmpty := entryIsEmpty(entry)
-	if wasEmpty && !nowEmpty {
-		t.count++
-	} else if !wasEmpty && nowEmpty && t.count > 0 {
-		t.count--
-	}
-	return t.writeHeaderLocked(file)
-}
-
-func (t *PairTable) writeListLocked(file *ManagedFile, index uint32, entry []byte) error {
-	recSize := t.keyWidth + PairEntrySize
-	body, err := t.readListBodyLocked(file)
-	if err != nil {
-		return err
-	}
-	pos, found := t.listSearchLocked(body, index)
-	nowEmpty := entryIsEmpty(entry)
-	if found {
-		if nowEmpty {
-			// Delete: drop the record. Trailing bytes beyond the new (shorter)
-			// body are left on disk but never read (count shrinks).
-			newBody := make([]byte, 0, len(body)-recSize)
-			newBody = append(newBody, body[:pos*recSize]...)
-			newBody = append(newBody, body[(pos+1)*recSize:]...)
-			t.count--
-			if len(newBody) > 0 {
-				if _, err := file.WriteAt(newBody, PairHeaderSize); err != nil {
-					return err
-				}
-			}
-			return t.writeHeaderLocked(file)
-		}
-		// Replace the entry bytes of an existing record in place.
-		off := int64(PairHeaderSize) + int64(pos*recSize+t.keyWidth)
-		if _, err := file.WriteAt(entry[:PairEntrySize], off); err != nil {
+	if count != t.count {
+		if _, err := file.WriteAt(t.encodeHeaderLocked(count), 0); err != nil {
 			return err
 		}
-		return t.writeHeaderLocked(file)
+		t.count = count
 	}
-	if nowEmpty {
+	next := new(pairDensePage)
+	*next = *page
+	copy(densePageEntry(next, index), entry)
+	view.pages[at].Store(next)
+	if page == emptyPairDensePage {
+		t.accountLocked(t.viewBytes + pairDensePageBytes)
+	}
+	return nil
+}
+
+func (t *PairTable) writeListLocked(view *pairNodeView, index uint32, entry []byte) error {
+	recSize := t.keyWidth + PairEntrySize
+	pos, found := view.search(index)
+	at := pos * recSize
+	var body []byte
+	switch {
+	case found && entryIsEmpty(entry):
+		// Delete: drop the record. Trailing bytes beyond the new (shorter)
+		// body are left on disk but never read (count shrinks).
+		body = make([]byte, 0, len(view.body)-recSize)
+		body = append(body, view.body[:at]...)
+		body = append(body, view.body[at+recSize:]...)
+	case found:
+		if bytes.Equal(view.body[at+t.keyWidth:at+recSize], entry) {
+			return nil
+		}
+		body = append(make([]byte, 0, len(view.body)), view.body...)
+		copy(body[at+t.keyWidth:], entry)
+	case entryIsEmpty(entry):
 		return nil // deleting a branch that is not present: no-op
+	case view.records() >= t.listCapacityLocked():
+		return t.densifyLocked(view, index, entry)
+	default:
+		// Insert the new record in sorted position.
+		body = make([]byte, len(view.body)+recSize)
+		copy(body, view.body[:at])
+		putBranchKeyBytes(body[at:], t.keyWidth, index)
+		copy(body[at+t.keyWidth:], entry)
+		copy(body[at+recSize:], view.body[at:])
 	}
-	if int(t.count)+1 > t.listCapacityLocked() {
-		return t.densifyLocked(file, body, index, entry)
-	}
-	// Insert the new record in sorted position.
-	rec := make([]byte, recSize)
-	putBranchKeyBytes(rec, t.keyWidth, index)
-	copy(rec[t.keyWidth:], entry[:PairEntrySize])
-	newBody := make([]byte, 0, len(body)+recSize)
-	newBody = append(newBody, body[:pos*recSize]...)
-	newBody = append(newBody, rec...)
-	newBody = append(newBody, body[pos*recSize:]...)
-	t.count++
-	if _, err := file.WriteAt(newBody, PairHeaderSize); err != nil {
+	if err := t.persistListLocked(view, body, pos); err != nil {
 		return err
 	}
-	return t.writeHeaderLocked(file)
+	t.count = uint32(len(body) / recSize)
+	t.publishLocked(&pairNodeView{keyWidth: t.keyWidth, body: body})
+	return nil
 }
 
-// densifyLocked converts a LIST node into a DENSE direct-mapped array. It clears
-// the region previously occupied by the LIST body (the only place with non-zero
-// bytes) so that unpopulated dense slots read back as zero, then places every
-// existing entry plus the new (index,entry) that triggered the transition.
-func (t *PairTable) densifyLocked(file *ManagedFile, body []byte, newIndex uint32, newEntry []byte) error {
+// persistListLocked scrive il corpo nuovo di un nodo LIST. Se il numero di
+// record è lo stesso è cambiato solo quello in pos.
+func (t *PairTable) persistListLocked(view *pairNodeView, body []byte, pos int) error {
 	recSize := t.keyWidth + PairEntrySize
-	oldCount := int(t.count)
-	if oldCount > 0 {
-		zero := make([]byte, oldCount*recSize)
-		if _, err := file.WriteAt(zero, PairHeaderSize); err != nil {
+	if t.env.pack != nil {
+		class, slot, err := t.env.pack.store(t.id, t.class, t.slot, t.keyWidth, body)
+		if err != nil {
 			return err
 		}
+		t.class, t.slot = class, slot
+		return nil
+	}
+	file, err := t.ensureFile()
+	if err != nil {
+		return err
+	}
+	if len(body) == len(view.body) {
+		from := pos * recSize
+		_, err := file.WriteAt(body[from:from+recSize], int64(PairHeaderSize+from))
+		return err
+	}
+	// Corpo e intestazione in una scrittura sola: stanno nello stesso settore e
+	// separarle lasciava scrivere su disco l'uno senza l'altra.
+	_, err = file.WriteAt(append(t.encodeHeaderLocked(uint32(len(body)/recSize)), body...), 0)
+	return err
+}
+
+// densifyLocked converts a LIST node into a DENSE direct-mapped array, placing
+// every existing entry plus the new (index,entry) that triggered the transition.
+// In its own file it first clears the region occupied by the LIST body (the only
+// place with non-zero bytes), so that unpopulated dense slots read back as zero;
+// coming from the shared pack the file is new, and the pack slot turns into a
+// marker only once the array is on its way to disk.
+func (t *PairTable) densifyLocked(view *pairNodeView, newIndex uint32, newEntry []byte) error {
+	if t.env.pack != nil {
+		// Un residuo di una conversione interrotta non deve riaffiorare fra gli
+		// zeri del nodo nuovo.
+		if err := os.Remove(t.env.nodePath(t.id)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	file, err := t.ensureFile()
+	if err != nil {
+		return err
+	}
+	if t.env.pack == nil && len(view.body) > 0 {
+		if _, err := file.WriteAt(make([]byte, len(view.body)), PairHeaderSize); err != nil {
+			return err
+		}
+	}
+	next := newPairDenseView(t.span)
+	for i := range next.pages {
+		next.pages[i].Store(emptyPairDensePage)
+	}
+	place := func(index uint32, entry []byte) error {
+		slot := &next.pages[index>>pairDensePageShift]
+		page := slot.Load()
+		if page == emptyPairDensePage {
+			page = new(pairDensePage)
+			slot.Store(page)
+		}
+		copy(densePageEntry(page, index), entry)
+		_, err := file.WriteAt(entry, denseOffset(index))
+		return err
+	}
+	records := view.records()
+	for i := 0; i < records; i++ {
+		if err := place(view.record(i)); err != nil {
+			return err
+		}
+	}
+	if err := place(newIndex, newEntry); err != nil {
+		return err
 	}
 	t.mode = PairModeDense
-	for i := 0; i < oldCount; i++ {
-		rec := body[i*recSize : (i+1)*recSize]
-		entry := rec[t.keyWidth : t.keyWidth+PairEntrySize]
-		if entryIsEmpty(entry) {
-			continue
-		}
-		idx := decodeBranchKeyBytes(rec, t.keyWidth)
-		if err := t.writeDenseEntryLocked(file, idx, entry); err != nil {
-			return err
-		}
-	}
-	if err := t.writeDenseEntryLocked(file, newIndex, newEntry); err != nil {
+	if _, err := file.WriteAt(t.encodeHeaderLocked(uint32(records+1)), 0); err != nil {
 		return err
 	}
-	t.count = uint32(oldCount + 1)
-	return t.writeHeaderLocked(file)
+	if t.env.pack != nil {
+		file.flushDirtySectors()
+		if err := t.env.pack.markDense(t.id, t.class, t.slot, t.keyWidth); err != nil {
+			return err
+		}
+		t.class, t.slot = pairPackClassPrimary, 0
+	}
+	t.count = uint32(records + 1)
+	t.publishLocked(next)
+	return nil
+}
+
+// eachEntry passa a fn i rami popolati in ordine di indice, finché restituisce
+// true. L'entry è condivisa e in sola lettura.
+func (t *PairTable) eachEntry(fn func(index uint32, entry []byte) bool) error {
+	view, err := t.snapshot()
+	if err != nil {
+		return err
+	}
+	return t.eachViewEntry(view, 0, uint32(t.span), fn)
+}
+
+// eachViewEntry è eachEntry sui soli rami [from, to) di una vista già presa.
+func (t *PairTable) eachViewEntry(view *pairNodeView, from, to uint32, fn func(index uint32, entry []byte) bool) error {
+	if from >= to {
+		return nil
+	}
+	if !view.dense() {
+		start := 0
+		if from > 0 {
+			start, _ = view.search(from)
+		}
+		for i, n := start, view.records(); i < n; i++ {
+			index, entry := view.record(i)
+			if index >= to {
+				return nil
+			}
+			if !entryIsEmpty(entry) && !fn(index, entry) {
+				return nil
+			}
+		}
+		return nil
+	}
+	for at := int(from >> pairDensePageShift); at < len(view.pages) && uint32(at)<<pairDensePageShift < to; at++ {
+		page, err := t.densePage(view, at)
+		if err != nil {
+			return err
+		}
+		if page == emptyPairDensePage {
+			continue
+		}
+		base := uint32(at) << pairDensePageShift
+		for index := max(from, base); index < min(to, base+pairDensePageEntries); index++ {
+			if entry := densePageEntry(page, index); !entryIsEmpty(entry) && !fn(index, entry) {
+				return nil
+			}
+		}
+	}
+	return nil
 }
 
 // PopulatedBranchIndices returns, in ascending branch-index order, the indices of
 // all non-empty entries. Enumeration callers iterate these instead of scanning
 // the full [0,span) range, making a scan O(populated) rather than O(capacity).
 func (t *PairTable) PopulatedBranchIndices() ([]uint32, error) {
-	file, err := t.ensureFile()
-	if err != nil {
-		return nil, err
-	}
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	if t.count == 0 {
-		return nil, nil
-	}
-	if t.mode == PairModeList {
-		recSize := t.keyWidth + PairEntrySize
-		body, err := t.readListBodyLocked(file)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]uint32, 0, t.count)
-		for i := 0; i < int(t.count); i++ {
-			rec := body[i*recSize : (i+1)*recSize]
-			if entryIsEmpty(rec[t.keyWidth:]) {
-				continue
-			}
-			out = append(out, decodeBranchKeyBytes(rec, t.keyWidth))
-		}
-		return out, nil
-	}
-	buf := make([]byte, int64(t.span)*int64(PairEntrySize))
-	if err := readSpanTolerant(file, buf, PairHeaderSize); err != nil {
-		return nil, err
-	}
-	out := make([]uint32, 0)
-	for i := 0; i < t.span; i++ {
-		if entryIsEmpty(buf[i*PairEntrySize : (i+1)*PairEntrySize]) {
-			continue
-		}
-		out = append(out, uint32(i))
-	}
-	return out, nil
+	var out []uint32
+	err := t.eachEntry(func(index uint32, _ []byte) bool {
+		out = append(out, index)
+		return true
+	})
+	return out, err
 }
 
 // SinglePopulatedBranch returns the sole populated branch index when the node has
 // exactly one, and ok=false otherwise (zero or more than one).
 //
-// It stops as soon as a second populated entry is found, so the common "this node
-// still has several children" case stays cheap — important because the delete path
-// calls it on every collapse check. Dense nodes are read in entry-aligned blocks
-// via readSpanTolerant rather than one span-wide read.
+// The entry count settles the common "this node still has several children" case
+// without looking at the entries — important because the delete path calls it on
+// every collapse check — and the walk stops at the second populated entry.
 func (t *PairTable) SinglePopulatedBranch() (uint32, bool, error) {
-	file, err := t.ensureFile()
-	if err != nil {
+	if _, err := t.snapshot(); err != nil {
 		return 0, false, err
 	}
 	t.mu.RLock()
-	defer t.mu.RUnlock()
-	if t.count == 0 {
+	count := t.count
+	t.mu.RUnlock()
+	if count != 1 {
 		return 0, false, nil
 	}
-
-	var idx uint32
-	found := false
-	take := func(candidate uint32) bool { // returns false when a second entry appears
-		if found {
-			return false
-		}
-		idx = candidate
-		found = true
-		return true
+	var index uint32
+	seen := 0
+	err := t.eachEntry(func(candidate uint32, _ []byte) bool {
+		index = candidate
+		seen++
+		return seen < 2
+	})
+	if err != nil || seen != 1 {
+		return 0, false, err
 	}
-
-	if t.mode == PairModeList {
-		recSize := t.keyWidth + PairEntrySize
-		body, err := t.readListBodyLocked(file)
-		if err != nil {
-			return 0, false, err
-		}
-		for i := 0; i < int(t.count); i++ {
-			rec := body[i*recSize : (i+1)*recSize]
-			if entryIsEmpty(rec[t.keyWidth:]) {
-				continue
-			}
-			if !take(decodeBranchKeyBytes(rec, t.keyWidth)) {
-				return 0, false, nil
-			}
-		}
-		return idx, found, nil
-	}
-
-	const blockEntries = 4096
-	for start := 0; start < t.span; start += blockEntries {
-		end := start + blockEntries
-		if end > t.span {
-			end = t.span
-		}
-		buf := make([]byte, (end-start)*PairEntrySize)
-		if err := readSpanTolerant(file, buf, denseOffset(uint32(start))); err != nil {
-			return 0, false, err
-		}
-		for i := 0; i < end-start; i++ {
-			if entryIsEmpty(buf[i*PairEntrySize : (i+1)*PairEntrySize]) {
-				continue
-			}
-			if !take(uint32(start + i)) {
-				return 0, false, nil
-			}
-		}
-	}
-	return idx, found, nil
+	return index, true, nil
 }
 
 // IsEmpty reports whether the node holds no populated entries.
 func (t *PairTable) IsEmpty() (bool, error) {
+	if _, err := t.snapshot(); err != nil {
+		return false, err
+	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.count == 0, nil
@@ -1161,41 +1347,53 @@ func (t *PairTable) Close() {
 	t.ReleaseFile()
 }
 
-// Snapshot returns a dense-addressed copy of the node (entry i at i*PairEntrySize)
-// so callers can scan by index without holding locks. LIST nodes are materialised
-// into their equivalent dense layout.
-func (t *PairTable) Snapshot() ([]byte, error) {
-	buf := make([]byte, int64(t.span)*int64(PairEntrySize))
+// settle porta il nodo al sistema operativo, senza fsync. Serve prima di
+// cancellare ciò a cui il nodo portava fino a un attimo fa.
+func (t *PairTable) settle() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.env.pack != nil && t.mode != PairModeDense {
+		return t.env.pack.settleSlot(t.class, t.packSlotLocked(), int(pairPackSlotSize[t.class]))
+	}
 	file, err := t.ensureFile()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	if t.mode == PairModeDense {
-		if err := readSpanTolerant(file, buf, PairHeaderSize); err != nil {
-			return nil, err
-		}
-		return buf, nil
-	}
-	body, err := t.readListBodyLocked(file)
-	if err != nil {
-		return nil, err
-	}
-	recSize := t.keyWidth + PairEntrySize
-	for i := 0; i < int(t.count); i++ {
-		rec := body[i*recSize : (i+1)*recSize]
-		idx := decodeBranchKeyBytes(rec, t.keyWidth)
-		if int(idx) < t.span {
-			copy(buf[int(idx)*PairEntrySize:], rec[t.keyWidth:t.keyWidth+PairEntrySize])
-		}
-	}
-	return buf, nil
+	file.flushDirtySectors()
+	return nil
 }
 
-// Path restituisce il percorso del file della tabella.
-func (t *PairTable) Path() string {
-	return t.path
+func (t *PairTable) packSlotLocked() uint32 {
+	if t.class == pairPackClassPrimary {
+		return t.id
+	}
+	return t.slot
+}
+
+// remove cancella il nodo dal disco. Chi lo sta ancora leggendo lo vede vuoto.
+func (t *PairTable) remove() error {
+	if t.env.pack != nil {
+		// La posizione nel contenitore serve per restituirne lo slot.
+		if _, err := t.snapshot(); err != nil {
+			return err
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.releaseFileLocked()
+	dense := t.mode == PairModeDense
+	t.removed, t.count = true, 0
+	t.view.Store(nil)
+	t.accountLocked(0)
+	if t.env.pack != nil {
+		if err := t.env.pack.remove(t.id, t.class, t.slot); err != nil {
+			return err
+		}
+		if !dense {
+			return nil
+		}
+	}
+	return os.Remove(t.env.nodePath(t.id))
 }
 
 func (t *PairTable) BranchCount() int {

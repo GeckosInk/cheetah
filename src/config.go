@@ -42,6 +42,10 @@ type DatabaseConfig struct {
 	// direct-mapped array once populated. Disabling it forces every node to the
 	// dense array from creation (legacy performance profile).
 	AdaptivePairIndex bool
+	// PackedPairNodes mette i nodi del trie in file condivisi (pair_pack.go)
+	// invece di un file per nodo. Vale solo con AdaptivePairIndex e si fissa
+	// alla creazione del database.
+	PackedPairNodes bool
 	// PairListMaxBytes is the sorted-list size (bytes) at which a node densifies.
 	// It also decides which nodes use a list at all: a node whose dense array
 	// already fits in this budget (any 1-byte-stride node) is dense from creation.
@@ -60,6 +64,7 @@ type DatabaseOverrides struct {
 	PayloadCacheEntries  *int
 	PayloadCacheBytes    *int64
 	AdaptivePairIndex    *bool
+	PackedPairNodes      *bool
 	PairListMaxBytes     *int
 	PairListMaxFillPct   *int
 	GraphCacheEnabled    *bool
@@ -90,6 +95,7 @@ func defaultConfig() Config {
 			PayloadCacheEntries:  defaultPayloadCacheEntries,
 			PayloadCacheBytes:    defaultPayloadCacheBytes,
 			AdaptivePairIndex:    true,
+			PackedPairNodes:      true,
 			PairListMaxBytes:     defaultPairListMaxBytes,
 			GraphCacheEnabled:    graphCache.Enabled,
 			GraphCacheSample:     graphCache.Sample,
@@ -187,6 +193,8 @@ func assignConfigValue(section, key, val string, cfg *Config) {
 			}
 		case "adaptive_pair_index":
 			cfg.DatabaseDefaults.AdaptivePairIndex = parseBool(val, cfg.DatabaseDefaults.AdaptivePairIndex)
+		case "packed_pair_nodes":
+			cfg.DatabaseDefaults.PackedPairNodes = parseBool(val, cfg.DatabaseDefaults.PackedPairNodes)
 		case "graph_cache_enabled":
 			cfg.DatabaseDefaults.GraphCacheEnabled = parseBool(val, cfg.DatabaseDefaults.GraphCacheEnabled)
 		case "graph_cache_sample":
@@ -334,6 +342,9 @@ func applyEnvOverrides(cfg *Config) {
 	if raw := strings.TrimSpace(os.Getenv("CHEETAH_ADAPTIVE_PAIR_INDEX")); raw != "" {
 		cfg.DatabaseDefaults.AdaptivePairIndex = parseBool(raw, cfg.DatabaseDefaults.AdaptivePairIndex)
 	}
+	if raw := strings.TrimSpace(os.Getenv("CHEETAH_PACKED_PAIR_NODES")); raw != "" {
+		cfg.DatabaseDefaults.PackedPairNodes = parseBool(raw, cfg.DatabaseDefaults.PackedPairNodes)
+	}
 	if v := parsePositiveInt(os.Getenv("CHEETAH_PAIR_LIST_MAX_BYTES")); v > 0 {
 		cfg.DatabaseDefaults.PairListMaxBytes = v
 	}
@@ -432,6 +443,9 @@ func mergeDatabaseConfig(base DatabaseConfig, override DatabaseOverrides) Databa
 	if override.AdaptivePairIndex != nil {
 		result.AdaptivePairIndex = *override.AdaptivePairIndex
 	}
+	if override.PackedPairNodes != nil {
+		result.PackedPairNodes = *override.PackedPairNodes
+	}
 	if override.PairListMaxBytes != nil {
 		result.PairListMaxBytes = *override.PairListMaxBytes
 	}
@@ -511,6 +525,12 @@ func parseDatabaseOverrideTokens(tokens []string) (DatabaseOverrides, error) {
 			overrides.PayloadCacheBytes = ptrInt64(parsed)
 		case "adaptive_pair_index":
 			overrides.AdaptivePairIndex = ptrBool(parseBool(val, true))
+		case "packed_pair_nodes":
+			parsed, ok := parseStrictBool(val)
+			if !ok {
+				return overrides, fmt.Errorf("packed_pair_nodes must be 0 or 1")
+			}
+			overrides.PackedPairNodes = ptrBool(parsed)
 		case "pair_list_max_bytes":
 			if v := parsePositiveInt(val); v > 0 {
 				overrides.PairListMaxBytes = ptrInt(v)
@@ -617,6 +637,7 @@ func (ov DatabaseOverrides) isEmpty() bool {
 		ov.PayloadCacheEntries == nil &&
 		ov.PayloadCacheBytes == nil &&
 		ov.AdaptivePairIndex == nil &&
+		ov.PackedPairNodes == nil &&
 		ov.PairListMaxBytes == nil &&
 		ov.PairListMaxFillPct == nil &&
 		ov.GraphCacheEnabled == nil &&
@@ -649,6 +670,9 @@ func mergeDatabaseOverrides(base DatabaseOverrides, extra DatabaseOverrides) Dat
 	}
 	if extra.AdaptivePairIndex != nil {
 		result.AdaptivePairIndex = extra.AdaptivePairIndex
+	}
+	if extra.PackedPairNodes != nil {
+		result.PackedPairNodes = extra.PackedPairNodes
 	}
 	if extra.PairListMaxBytes != nil {
 		result.PairListMaxBytes = extra.PairListMaxBytes
@@ -698,6 +722,9 @@ func renderDatabaseOverrides(ov DatabaseOverrides) []string {
 	}
 	if ov.AdaptivePairIndex != nil {
 		lines = append(lines, fmt.Sprintf("adaptive_pair_index=%d", boolToInt(*ov.AdaptivePairIndex)))
+	}
+	if ov.PackedPairNodes != nil {
+		lines = append(lines, fmt.Sprintf("packed_pair_nodes=%d", boolToInt(*ov.PackedPairNodes)))
 	}
 	if ov.PairListMaxBytes != nil {
 		lines = append(lines, fmt.Sprintf("pair_list_max_bytes=%d", *ov.PairListMaxBytes))
@@ -789,6 +816,7 @@ func databaseSettingTokens(cfg DatabaseConfig) []string {
 		fmt.Sprintf("sharded_key_slots=%d", boolToInt(cfg.ShardedKeySlots)),
 		fmt.Sprintf("key_slot_bits=%d", cfg.KeySlotBits),
 		fmt.Sprintf("adaptive_pair_index=%d", boolToInt(cfg.AdaptivePairIndex)),
+		fmt.Sprintf("packed_pair_nodes=%d", boolToInt(cfg.PackedPairNodes)),
 		fmt.Sprintf("pair_list_max_bytes=%d", cfg.PairListMaxBytes),
 		fmt.Sprintf("pair_list_max_fill_percent=%d", cfg.PairListMaxFillPercent),
 		fmt.Sprintf("payload_cache_entries=%d", cfg.PayloadCacheEntries),
@@ -810,6 +838,7 @@ func databaseSettingMap(cfg DatabaseConfig) map[string]any {
 		"sharded_key_slots":          cfg.ShardedKeySlots,
 		"key_slot_bits":              cfg.KeySlotBits,
 		"adaptive_pair_index":        cfg.AdaptivePairIndex,
+		"packed_pair_nodes":          cfg.PackedPairNodes,
 		"pair_list_max_bytes":        cfg.PairListMaxBytes,
 		"pair_list_max_fill_percent": cfg.PairListMaxFillPercent,
 		"payload_cache_entries":      cfg.PayloadCacheEntries,

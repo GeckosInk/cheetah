@@ -741,6 +741,7 @@ class FakeCheetahServer:
         effective = {
             "pair_index_bytes": settings.get("pair_bytes", settings.get("pair_index_bytes", "1")),
             "adaptive_pair_index": settings.get("adaptive_pair_index", "1"),
+            "packed_pair_nodes": settings.get("packed_pair_nodes", "1"),
             "pair_list_max_bytes": settings.get("pair_list_max_bytes", "4096"),
             "pair_list_max_fill_percent": settings.get("pair_list_max_fill_percent", "0"),
             "payload_cache_entries": settings.get("payload_cache_entries", "16384"),
@@ -774,6 +775,7 @@ class FakeCheetahServer:
             "pair_bytes": "pair_index_bytes",
             "pair_index_bytes": "pair_index_bytes",
             "adaptive_pair_index": "adaptive_pair_index",
+            "packed_pair_nodes": "packed_pair_nodes",
             "pair_list_max_bytes": "pair_list_max_bytes",
             "pair_list_max_fill_percent": "pair_list_max_fill_percent",
         }

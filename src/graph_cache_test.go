@@ -908,3 +908,165 @@ func TestGraphCacheScopedDeletePreservesRemainingEntryCount(t *testing.T) {
 		t.Fatalf("the convergence must remain counted after a link-only delete, got %d", got)
 	}
 }
+
+// La forza salvata è quella del cammino: quanto il seme assomigliava
+// all'origine lo rimette la recall che la usa, e contarlo due volte faceva
+// sparire proprio le scorciatoie trovate a parole.
+func TestGraphCacheStoresPathStrengthNotSeedScore(t *testing.T) {
+	db := newRecallTestDB(t)
+	store := forceGraphCache(t, db, true)
+	seedRecallGraph(t, db)
+
+	resp := assertCommandPrefix(t, db, "GRAPH_RECALL seeds=luna expand=lexical hops=2 precision=0.05", "SUCCESS")
+	seed := recallPayload(t, resp).Seeds[0].Matches[0]
+	if seed.ID != "cat:luna" || seed.Score > 0.9 {
+		t.Fatalf("expected a partial lexical match, got %+v", seed)
+	}
+	entry, found := store.read(graphCacheLinkKey("cat:luna", "country:germany"))
+	if !found {
+		t.Fatal("the two-hop association was not remembered")
+	}
+	want := graphRecallDefaultDecay * graphRecallDefaultDecay
+	if entry.Score < want-0.001 || entry.Score > want+0.001 {
+		t.Fatalf("stored strength %.4f, want the path's own %.4f", entry.Score, want)
+	}
+}
+
+// Un ricordo non si conferma da solo. Finché il grafo lo dice ancora viene
+// riscoperto e contato; quando l'arco sparisce smette di rinforzarsi.
+func TestGraphCacheShortcutsAreReinforcedOnlyByRealPaths(t *testing.T) {
+	db := newRecallTestDB(t)
+	store := forceGraphCache(t, db, true)
+	seedRecallGraph(t, db)
+	key := graphCacheLinkKey("cat:luna", "country:germany")
+	observations := func() uint32 {
+		entry, found := store.read(key)
+		if !found {
+			t.Fatal("shortcut missing")
+		}
+		return uint32(entry.Observations)
+	}
+	const recall = "GRAPH_RECALL seeds=cat:luna hops=2 precision=0.05"
+	assertCommandPrefix(t, db, recall, "SUCCESS")
+	first := observations()
+
+	resp := assertCommandPrefix(t, db, recall, "SUCCESS")
+	association, ok := findAssociation(recallPayload(t, resp), "country:germany")
+	if !ok || len(association.Via) != 2 || association.Via[0].Cached {
+		t.Fatalf("a rediscovered shortcut must show the real path: %+v", association)
+	}
+	if got := observations(); got != first+1 {
+		t.Fatalf("observations %d after a rediscovery, want %d", got, first+1)
+	}
+
+	assertCommandPrefix(t, db, "GRAPH_EDGE_DEL from=city:berlin to=country:germany type=located_in", "SUCCESS")
+	assertCommandPrefix(t, db, recall, "SUCCESS")
+	assertCommandPrefix(t, db, recall, "SUCCESS")
+	if got := observations(); got != first+1 {
+		t.Fatalf("the shortcut kept reinforcing itself: %d observations, want %d", got, first+1)
+	}
+}
+
+// Domande che possono avere risposte diverse non condividono la convergenza.
+func TestGraphCacheServeRespectsLimitAndSeedGrouping(t *testing.T) {
+	db := newRecallTestDB(t)
+	forceGraphCache(t, db, true)
+	seedRecallGraph(t, db)
+	const base = "GRAPH_RECALL seeds=cat:luna,person:marco hops=2 precision=0.1 min_sources=2"
+	assertCommandPrefix(t, db, base+" limit=1", "SUCCESS")
+	resp := assertCommandPrefix(t, db, base+" cache=serve", "SUCCESS")
+	if got := len(recallPayload(t, resp).Associations); got < 2 {
+		t.Fatalf("a wider limit was answered with the %d convergences of a narrower one", got)
+	}
+	match := func(id string) graphRecallSeedMatch { return graphRecallSeedMatch{ID: id, Score: 1} }
+	opts := graphRecallOptions{Hops: 2}
+	apart := []graphRecallSeedResolution{{Term: "x", Matches: []graphRecallSeedMatch{match("a")}}, {Term: "y", Matches: []graphRecallSeedMatch{match("b")}}}
+	together := []graphRecallSeedResolution{{Term: "z", Matches: []graphRecallSeedMatch{match("a"), match("b")}}}
+	if graphCacheSignature(graphCacheOrigins(apart), &opts) == graphCacheSignature(graphCacheOrigins(together), &opts) {
+		t.Fatal("two seeds can converge, one term matching both nodes cannot")
+	}
+}
+
+// Con più scorciatoie che posti rispondono le più forti, non le prime in ordine
+// di chiave, e solo quelle contano come usate.
+func TestGraphCacheLinksReturnsTheStrongest(t *testing.T) {
+	db := newRecallTestDB(t)
+	store := forceGraphCache(t, db, true)
+	for i := 0; i < 8; i++ {
+		store.observeLink("a", fmt.Sprintf("n%d", i), 0.1*float64(i+1), 2, 1, 0)
+	}
+	links := store.linksOf("a", 2, -1)
+	if len(links) != 2 || links[0].ID != "n7" || links[1].ID != "n6" {
+		t.Fatalf("linksOf = %+v", links)
+	}
+	if entry, _ := store.read(graphCacheLinkKey("a", "n0")); entry.Hits != 0 {
+		t.Fatalf("an unreturned shortcut counted a hit: %+v", entry)
+	}
+}
+
+// I conteggi aspettano in memoria, ma si leggono subito aggiornati, arrivano su
+// disco alla chiusura e non riportano in vita una riga cancellata.
+func TestGraphCacheCounterUpdatesAreBatched(t *testing.T) {
+	dir := t.TempDir()
+	open := func() (*Database, *graphCacheStore) {
+		db, err := NewDatabase("batched", dir, nil, defaultConfig().DatabaseDefaults, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db, forceGraphCache(t, db, true)
+	}
+	onDisk := func(db *Database, key []byte) graphCacheEntry {
+		payload, found, err := db.getPairPayload(key)
+		if err != nil || !found {
+			t.Fatalf("row missing: %v", err)
+		}
+		entry, err := decodeGraphCacheEntry(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entry
+	}
+	db, store := open()
+	key := graphCacheLinkKey("a", "b")
+	for i := 0; i < 5; i++ {
+		store.observeLink("a", "b", 0.5, 2, 1, -1)
+	}
+	store.linksOf("a", 4, -1)
+	if entry, _ := store.read(key); entry.Observations != 5 || entry.Hits != 1 {
+		t.Fatalf("reads must see waiting updates: %+v", entry)
+	}
+	if entry := onDisk(db, key); entry.Observations != 1 || entry.Hits != 0 {
+		t.Fatalf("reinforcement rewrote the row: %+v", entry)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, store = open()
+	defer db.Close()
+	if entry := onDisk(db, key); entry.Observations != 5 || entry.Hits != 1 {
+		t.Fatalf("a clean close lost the counters: %+v", entry)
+	}
+	store.observeLink("a", "b", 0.5, 2, 1, -1)
+	assertCommandPrefix(t, db, "DEL graph_cache", "SUCCESS")
+	store.flushPending()
+	if _, found := store.read(key); found {
+		t.Fatal("a waiting update brought a deleted row back")
+	}
+	store.observeLink("a", "b", 0.25, 2, 1, -1)
+	if entry, found := store.read(key); !found || entry.Observations != 1 || entry.Score > 0.26 {
+		t.Fatalf("a new row inherited the deleted one: %+v", entry)
+	}
+
+	// Una stripe non accumula senza limite anche se nessuno la svuota.
+	for i := 0; i < 64*graphCacheStripePending; i++ {
+		to := fmt.Sprintf("n%05d", i)
+		store.observeLink("wide", to, 0.5, 2, 1, -1)
+		store.observeLink("wide", to, 0.5, 2, 1, -1)
+	}
+	for i := range store.stripes {
+		if waiting := len(store.stripes[i].pending); waiting >= graphCacheStripePending {
+			t.Fatalf("stripe %d holds %d updates", i, waiting)
+		}
+	}
+}

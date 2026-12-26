@@ -32,14 +32,14 @@ func TestDatabaseConfigAppliesHotSettingsAndReportsTrieReset(t *testing.T) {
 		t.Fatalf("GetDatabase: %v", err)
 	}
 
-	resp := controlCommand(t, engine, "DB_CONFIG", "default payload_cache_entries=7 payload_cache_bytes=4096 graph_cache_sample=0.5 pair_bytes=2 sharded_key_slots=0 key_slot_bits=12")
+	resp := controlCommand(t, engine, "DB_CONFIG", "default payload_cache_entries=7 payload_cache_bytes=4096 graph_cache_sample=0.5 pair_bytes=2 packed_pair_nodes=0 sharded_key_slots=0 key_slot_bits=12")
 	if !strings.HasPrefix(resp, "SUCCESS,database_configured=default,loaded=1") {
 		t.Fatalf("DB_CONFIG = %q", resp)
 	}
 	for _, want := range []string{
 		"applied=payload_cache_entries;payload_cache_bytes;graph_cache_sample",
 		"reopen=-",
-		"reset=pair_index_bytes;sharded_key_slots;key_slot_bits",
+		"reset=pair_index_bytes;sharded_key_slots;key_slot_bits;packed_pair_nodes",
 	} {
 		if !strings.Contains(resp, want) {
 			t.Fatalf("DB_CONFIG response missing %q: %s", want, resp)
@@ -80,6 +80,9 @@ func TestDatabaseConfigAppliesHotSettingsAndReportsTrieReset(t *testing.T) {
 	}
 	if db2.branchCodec.chunkBytes != 1 {
 		t.Fatalf("pair marker did not win after restart: stride=%d", db2.branchCodec.chunkBytes)
+	}
+	if db2.pairNodes.pack == nil {
+		t.Fatal("packed_pair_nodes=0 moved an existing database out of its shared files")
 	}
 }
 

@@ -1,16 +1,12 @@
 package main
 
 import (
-	"container/list"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sync"
-	"sync/atomic"
-	"time"
 )
 
 var errJumpNodeMissing = errors.New("jump_node_missing")
@@ -27,7 +23,7 @@ const jumpIDReservationChunk = 1024
 
 // Quanti nodi jump restano in RAM. Una camminata sul trie ne rilegge gli stessi
 // pochi per ogni chiave inserita, e ognuno costava due open+read+close.
-const defaultJumpCacheEntries = 65536
+const defaultJumpCacheEntries = 1 << 18
 
 type JumpNode struct {
 	ID             uint32
@@ -38,9 +34,9 @@ type JumpNode struct {
 	NextTableID    uint32
 }
 
-// clone isola la copia in cache dal chiamante: i lettori di loadJump trattano
-// il nodo come proprio (insertThroughJump ne riscrive i campi), e restituire il
-// puntatore in cache lo farebbe mutare alle spalle di tutti gli altri.
+// clone isola la copia in cache dal chiamante: chi modifica un jump
+// (insertThroughJump ne riscrive i campi) non può lavorare sul nodo condiviso,
+// lo cambierebbe alle spalle di tutti gli altri.
 func (n *JumpNode) clone() *JumpNode {
 	if n == nil {
 		return nil
@@ -50,126 +46,50 @@ func (n *JumpNode) clone() *JumpNode {
 	return &copied
 }
 
-// jumpCache è una LRU sullo stesso schema di pairTableCache: la coerenza è
-// garantita dal fatto che ogni riempimento e ogni mutazione passa da jumpMu.
+// jumpCache è una cache a mappatura diretta: la casella di un jump è il suo ID
+// modulo la capacità, e contiene un nodo che nessuno modifica più. Una lettura
+// sono due load atomiche, senza lock né copia: il jump che porta un prefisso
+// comune a tutte le chiavi viene attraversato da ogni lookup, e con una LRU
+// tutte le connessioni passavano dal lock del suo shard. Gli ID sono
+// sequenziali, quindi due jump si contendono una casella solo quando ce ne sono
+// più di quante la cache ne tenga.
+//
+// La coerenza è garantita dal fatto che ogni riempimento e ogni mutazione passa
+// da jumpMu, dopo aver scritto il file.
 type jumpCache struct {
-	shards []jumpCacheShard
+	mask  uint32
+	slots pagedIndex[JumpNode]
 }
-
-// jumpCacheShard è una LRU indipendente con il proprio lock. La cache è
-// divisa perché le letture la consultano senza jumpMu: con un solo lock
-// globale (prima era jumpMu stesso) ogni lettura del trie che attraversa un
-// jump si serializzava su tutte le connessioni, e PAIR_GET non guadagnava
-// nulla da otto core.
-type jumpCacheShard struct {
-	mu      sync.RWMutex
-	limit   int
-	order   *list.List
-	entries map[uint32]*list.Element
-}
-
-// jumpCacheItem è il valore di un elemento della LRU. touched limita gli
-// spostamenti in testa (che vogliono il lock esclusivo) a uno ogni
-// jumpCacheTouchInterval: il jump che porta un prefisso comune a tutte le
-// chiavi viene letto da ogni lookup, e spostarlo ogni volta serializzava di
-// nuovo le letture sul suo shard.
-type jumpCacheItem struct {
-	node    *JumpNode
-	touched atomic.Int64
-}
-
-const jumpCacheTouchInterval = int64(50 * time.Millisecond)
-
-const jumpCacheShards = 32
 
 func newJumpCache(limit int) *jumpCache {
-	if limit <= 0 {
+	size := uint32(1)
+	for int(size) < limit {
+		size <<= 1
+	}
+	return &jumpCache{mask: size - 1}
+}
+
+// get restituisce il nodo condiviso: è in sola lettura.
+func (c *jumpCache) get(id uint32) *JumpNode {
+	if c == nil {
 		return nil
 	}
-	per := (limit + jumpCacheShards - 1) / jumpCacheShards
-	c := &jumpCache{shards: make([]jumpCacheShard, jumpCacheShards)}
-	for i := range c.shards {
-		c.shards[i] = jumpCacheShard{
-			limit:   per,
-			order:   list.New(),
-			entries: make(map[uint32]*list.Element, per/8+1),
-		}
+	if node := c.slots.load(id & c.mask); node != nil && node.ID == id {
+		return node
 	}
-	return c
+	return nil
 }
 
-func (c *jumpCache) shard(id uint32) *jumpCacheShard {
-	// Gli id sono sequenziali: un mescolamento moltiplicativo li sparge.
-	return &c.shards[(id*2654435761)>>27%jumpCacheShards]
-}
-
-// get restituisce una copia del nodo, così il chiamante può usarla fuori dal
-// lock dello shard senza condividere il nodo in cache.
-func (c *jumpCache) get(id uint32) (*JumpNode, bool) {
-	if c == nil {
-		return nil, false
-	}
-	s := c.shard(id)
-	s.mu.RLock()
-	element, ok := s.entries[id]
-	if !ok {
-		s.mu.RUnlock()
-		return nil, false
-	}
-	item := element.Value.(*jumpCacheItem)
-	node := item.node.clone()
-	now := coarseNowNanos()
-	stale := now-item.touched.Load() >= jumpCacheTouchInterval
-	s.mu.RUnlock()
-	if stale {
-		s.mu.Lock()
-		if current, ok := s.entries[id]; ok {
-			s.order.MoveToFront(current)
-			current.Value.(*jumpCacheItem).touched.Store(now)
-		}
-		s.mu.Unlock()
-	}
-	return node, true
-}
-
+// put prende possesso del nodo: chi lo passa non deve più toccarlo.
 func (c *jumpCache) put(node *JumpNode) {
-	if c == nil || node == nil {
-		return
-	}
-	s := c.shard(node.ID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := coarseNowNanos()
-	if element, ok := s.entries[node.ID]; ok {
-		item := &jumpCacheItem{node: node}
-		item.touched.Store(now)
-		element.Value = item
-		s.order.MoveToFront(element)
-		return
-	}
-	item := &jumpCacheItem{node: node}
-	item.touched.Store(now)
-	s.entries[node.ID] = s.order.PushFront(item)
-	for s.order.Len() > s.limit {
-		oldest := s.order.Back()
-		if oldest == nil {
-			return
-		}
-		s.order.Remove(oldest)
-		delete(s.entries, oldest.Value.(*jumpCacheItem).node.ID)
+	if c != nil && node != nil {
+		c.slots.slot(node.ID & c.mask).Store(node)
 	}
 }
 
 func (c *jumpCache) drop(id uint32) {
-	if c == nil {
-		return
-	}
-	s := c.shard(id)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if element, ok := s.entries[id]; ok {
-		s.order.Remove(element)
-		delete(s.entries, id)
+	if c.get(id) != nil {
+		c.slots.slot(id & c.mask).Store(nil)
 	}
 }
 
@@ -235,12 +155,23 @@ func (db *Database) createJump(bytes []byte, hasTerminal bool, terminalKey uint6
 	return id, nil
 }
 
+// loadJump restituisce una copia che il chiamante può modificare; chi legge
+// soltanto usa sharedJump.
 func (db *Database) loadJump(id uint32) (*JumpNode, error) {
+	node, err := db.sharedJump(id)
+	if err != nil {
+		return nil, err
+	}
+	return node.clone(), nil
+}
+
+// sharedJump restituisce il nodo in cache, in sola lettura.
+func (db *Database) sharedJump(id uint32) (*JumpNode, error) {
 	// Percorso caldo senza jumpMu: la cache è coerente perché chi la
 	// riempie o la aggiorna (miss qui sotto, writeJumpLocked, deleteJump) lo
 	// fa sotto jumpMu, dopo aver scritto il file. Un lettore concorrente vede
 	// il nodo vecchio o quello nuovo, esattamente come quando aspettava il lock.
-	if cached, ok := db.jumpNodes.Load().get(id); ok {
+	if cached := db.jumpNodes.Load().get(id); cached != nil {
 		return cached, nil
 	}
 
@@ -251,14 +182,14 @@ func (db *Database) loadJump(id uint32) (*JumpNode, error) {
 		return nil, err
 	}
 
-	if cached, ok := db.jumpNodes.Load().get(id); ok {
+	if cached := db.jumpNodes.Load().get(id); cached != nil {
 		return cached, nil
 	}
 
 	node, err := db.loadJumpFromIndexLocked(id)
 	if err == nil {
 		db.jumpNodes.Load().put(node)
-		return node.clone(), nil
+		return node, nil
 	}
 
 	// I file `<id>.jump` sono il formato vecchio: se all'apertura non ce n'era
@@ -284,7 +215,7 @@ func (db *Database) loadJump(id uint32) (*JumpNode, error) {
 		_ = db.deleteLegacyJumpFileLocked(id)
 	}
 	db.jumpNodes.Load().put(legacy)
-	return legacy.clone(), nil
+	return legacy, nil
 }
 
 func (db *Database) loadJumpFromIndexLocked(id uint32) (*JumpNode, error) {

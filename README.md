@@ -130,6 +130,8 @@ Environment variables:
 
 - `CHEETAH_DATA_DIR` — root directory for database folders (defaults to `cheetah_data`).
 - `CHEETAH_PAYLOAD_CACHE_ENTRIES` / `_MB` / `_BYTES` — cache tuning knobs.
+- `CHEETAH_PACKED_PAIR_NODES` — store many trie nodes per file in newly created databases (default on).
+- `CHEETAH_PAIR_NODE_CACHE_MB` — memory for decoded trie nodes, per database (default 64).
 - `CHEETAH_SHARDED_KEY_SLOTS` / `CHEETAH_KEY_SLOT_BITS` — opt-in adaptive main-key sharding and its slot width.
 - `CHEETAH_GRAPH_CACHE_GLOBAL_CAPACITY` — process-wide association-cache ceiling (default 65,536; `0` means unlimited).
 - `CHEETAH_LOG_LEVEL` — set to `3`/`debug` for level 3 traces (command ingress, reducer/trie steps).
@@ -142,7 +144,7 @@ Prefer declarative settings? Copy `config.example.ini` to `config.ini` (or point
 - `[server]` covers `listen_addr`, `data_dir`, `default_database`, and the process-wide
   `graph_cache_global_capacity`.
 - `[database]` sets `pair_index_bytes` (1 or 2), `adaptive_pair_index` (default `true`),
-  `sharded_key_slots` (default `false`) and `key_slot_bits` (default 12), plus
+  `packed_pair_nodes` (default `true`), `sharded_key_slots` (default `false`) and `key_slot_bits` (default 12), plus
   payload-cache sizing and the persisted `graph_cache_*` profile.
 - `[tuning]` exposes `max_pair_tables` so you can pin the open-file budget,
   `pair_list_max_bytes` (default 4096) — the sorted-list size at which an adaptive node expands into
@@ -158,7 +160,7 @@ retunes association admission without reopening the handle.
 Pair geometry is recorded in `pairs/format.dat`; key-slot geometry is recorded in
 `main_keys.format.dat`. The markers pin these creation-time choices so editing `config.ini` never
 reinterprets existing on-disk data. A key-slot mismatch is refused on open; use
-`RESET_DB <name> [pair_bytes=…] [adaptive_pair_index=…] [sharded_key_slots=…] [key_slot_bits=…]`
+`RESET_DB <name> [pair_bytes=…] [adaptive_pair_index=…] [packed_pair_nodes=…] [sharded_key_slots=…] [key_slot_bits=…]`
 to rebuild with new settings. A `pairs/` directory written before its format marker existed is refused at open with
 `incompatible_pair_format_rebuild_required`; rebuild it and re-ingest.
 
@@ -512,7 +514,7 @@ budget, and the settings survive a restart because they live beside the data:
 
 ```text
 [cheetah_data/default]> DB_CREATE bench pair_bytes=2 payload_cache_mb=256
-SUCCESS,database_created=bench,pair_index_bytes=2,adaptive_pair_index=1,pair_list_max_bytes=4096,pair_list_max_fill_percent=0,payload_cache_entries=16384,payload_cache_bytes=268435456,graph_cache_enabled=1,graph_cache_sample=0.25,graph_cache_capacity=65536,graph_cache_half_life=6h0m0s,graph_cache_min_utility=0.05,graph_cache_budget=64,graph_cache_interval=15s,graph_cache_page=256
+SUCCESS,database_created=bench,pair_index_bytes=2,adaptive_pair_index=1,packed_pair_nodes=1,pair_list_max_bytes=4096,pair_list_max_fill_percent=0,payload_cache_entries=16384,payload_cache_bytes=268435456,graph_cache_enabled=1,graph_cache_sample=0.25,graph_cache_capacity=65536,graph_cache_half_life=6h0m0s,graph_cache_min_utility=0.05,graph_cache_budget=64,graph_cache_interval=15s,graph_cache_page=256
 [cheetah_data/default]> DB_CONFIG bench payload_cache_mb=128 graph_cache_sample=0.5
 SUCCESS,database_configured=bench,loaded=1,applied=payload_cache_bytes;graph_cache_sample,on_open=-,reopen=-,reset=-,…
 [cheetah_data/default]> DB_CREATE bench
@@ -849,9 +851,9 @@ yet. Recall answers what a query cannot be written for:
 
 ```text
 [cheetah_data/notes]> GRAPH_RECALL seeds=cat:luna,person:marco hops=2 precision=0.1 limit=4
-SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=3,visited=7,expanded=10,hydrated=28,references=0,count=4,bridges=4,truncated=0,precision=0.100,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,cache=miss,cache_injected=0,cache_links=<n>,cache_common=4,payload=<base64>
+SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=3,visited=7,expanded=7,hydrated=16,references=0,count=4,bridges=4,truncated=0,precision=0.100,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,cache=miss,cache_injected=0,cache_links=<n>,cache_common=4,payload=<base64>
 # payload decodes to {"seeds":[{"term":"cat:luna","matches":[{"id":"cat:luna","score":1,"match":"exact"},
-#                                                            {"id":"cat:mia","score":0.33,"match":"lexical"}]}, …],
+#                                                            {"id":"cat:mia","score":0.445381,"match":"lexical"}]}, …],
 #  "associations":[
 #   {"id":"city:berlin","score":0.72325,"novelty":0.361625,"distance":1,"source_count":2,"bridge":true,
 #    "sources":[{"seed":"cat:luna","activation":0.55,"hops":1},{"seed":"person:marco","activation":0.385,"hops":1}],
@@ -863,7 +865,7 @@ SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=3,visited=7,expanded=10,hydrated=2
 # cat:mia lexically.
 
 [cheetah_data/notes]> GRAPH_RECALL seeds=cat:luna,person:marco hops=3 precision=0.05 min_sources=2 limit=4
-SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=3,visited=7,expanded=14,hydrated=34,references=0,count=4,bridges=4,truncated=0,precision=0.050,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,cache=miss,cache_injected=0,cache_links=<n>,cache_common=4,payload=<base64>
+SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=3,visited=7,expanded=7,hydrated=16,references=0,count=4,bridges=4,truncated=0,precision=0.050,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,cache=miss,cache_injected=0,cache_links=<n>,cache_common=4,payload=<base64>
 # the "what do these two have to do with each other?" view: only nodes both seeds reach
 
 [cheetah_data/notes]> GRAPH_RECALL seeds=berlin hops=1 precision=0.1 limit=4
@@ -886,14 +888,14 @@ SUCCESS,job=graph_recall_1,command=GRAPH_RECALL,…,payload=<base64>
 
 [cheetah_data/notes]> GRAPH_SIMILAR id=cat:luna limit=3
 SUCCESS,command=GRAPH_SIMILAR,id=cat:luna,count=3,truncated=0,payload=<base64>
-# payload decodes to: [{"id":"cat:mia","score":0.777778,"context":0.666667,"lexical":0.333333,
+# payload decodes to: [{"id":"cat:mia","score":0.789888,"context":0.698814,"lexical":0.302385,
 #                       "shared_count":2,"shared":["breed:siamese","city:berlin"]}, …]
 # luna and mia are never linked to each other; they are similar because of where they both point
 
 [cheetah_data/notes]> GRAPH_TERM_INDEX action=stats
-SUCCESS,command=GRAPH_TERM_INDEX,action=stats,enabled=1,entries=21,weighted=1,nodes=9,tokens=14,trigrams=58
+SUCCESS,command=GRAPH_TERM_INDEX,action=stats,enabled=1,entries=14,weighted=1,nodes=7,tokens=12,trigrams=64
 [cheetah_data/notes]> GRAPH_TERM_INDEX action=rebuild limit=4096
-SUCCESS,command=GRAPH_TERM_INDEX,action=rebuild,nodes=9,terms=21,next_cursor=*
+SUCCESS,command=GRAPH_TERM_INDEX,action=rebuild,nodes=7,terms=14,next_cursor=*
 # next_cursor=* means the whole graph fitted in one slice; otherwise pass the token back
 ```
 
@@ -913,7 +915,8 @@ Two things get remembered, because there are two different questions:
 - a **shortcut** `l/<from>/<to>` — "starting here you reach there, this strongly". A link that had
   cost three hops to find costs zero the next time, and the spread restarts from it with its budget
   intact. The key is directed: spreading activation is not symmetric, and `l/<from>/` being a prefix
-  is what makes a node's shortcuts a single scan rather than a search.
+  is what makes a node's shortcuts a single scan rather than a search. It stores the strength of the
+  path alone, not how well the seed matched its starting node.
 - a **convergence** `q/<signature>` — what a whole seed set has in common. This is the memo of the
   comparison itself, for the case where no single input is expensive but comparing all of them is.
 
@@ -928,7 +931,8 @@ the first two:
 2. **Recurrence.** Each row counts `observations` (times the fact was rediscovered) and `hits` (times
    the row actually answered) **separately**. Their ratio is the usage probability — the direct
    measure of whether that row is earning its place, and the thing that distinguishes a row written
-   often and read never from one that pays for itself.
+   often and read never from one that pays for itself. Only a path through real edges counts as a
+   rediscovery: a shortcut confirmed by nothing but itself stops being reinforced and decays.
 3. **Continuous pruning and compression.** A background maintainer decays utility over time, drops
    what falls below threshold, and halves the survivors' counters on every completed lap, so the
    numbers stay small and comparable and an old, famous row cannot outrank a new, useful one forever.
@@ -1732,6 +1736,13 @@ Scoring, in one line each:
   what a plain one does, and `precision` remains a belief threshold as much as a distance one. It
   gates seed resolution too: a free-text seed must overlap a node's words by at least `precision`.
   Declared synonym types keep their fixed synonym decay.
+- **Hubs** pass on less. A node reached along the way that has more than 8 links forwards its
+  activation multiplied by `sqrt(8 / links)`: being connected to something everything is connected to
+  says little about either end. A seed is never damped, whatever its degree — asking about a hub is a
+  legitimate question — so at `hops=1` a score is exactly seed × decay × edge.
+- **Free-text seeds** may be whole sentences. A node's score is the rarity-weighted share of its own
+  words the text covers; words of the text the node does not have count for a tenth, because a
+  sentence names several things and the node that matches one of them well should not pay for the rest.
 - **Convergence** combines the seeds in noisy-OR (`1 − Π(1 − aᵢ)`): a node two seeds each reach at
   0.55 scores **0.7975**, above either of their own direct neighbours. `bridge=true` marks it.
 - **`distance`** is conceptual depth: crossing a synonym edge costs a hop but no distance, because an
@@ -1741,7 +1752,7 @@ Scoring, in one line each:
 
 ```text
 [cheetah_data/default]> GRAPH_RECALL seeds=cat:luna,person:marco hops=2 precision=0.1 limit=8
-SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=2,visited=8,expanded=6,hydrated=15,references=0,count=6,bridges=3,truncated=0,precision=0.100,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,payload=<base64>
+SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=2,visited=8,expanded=5,hydrated=11,references=0,count=6,bridges=3,truncated=0,precision=0.100,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,payload=<base64>
 # payload decodes to {"seeds":[…],"associations":[
 #   {"id":"city:berlin","score":0.7975,"novelty":0.39875,"distance":1,"source_count":2,"bridge":true,
 #    "sources":[{"seed":"cat:luna","activation":0.55,"hops":1},{"seed":"person:marco","activation":0.55,"hops":1}],
@@ -1750,7 +1761,7 @@ SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=2,visited=8,expanded=6,hydrated=15
 #   {"id":"breed:siamese","score":0.55,"novelty":0.1375,"distance":1,"source_count":1,…}, …]}
 
 [cheetah_data/default]> GRAPH_RECALL seeds=cat:luna,person:marco hops=3 precision=0.05 min_sources=2
-SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=2,visited=8,expanded=13,hydrated=24,references=0,count=5,bridges=5,truncated=0,precision=0.050,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,payload=<base64>
+SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=2,visited=8,expanded=8,hydrated=14,references=0,count=5,bridges=5,truncated=0,precision=0.050,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,payload=<base64>
 # only what more than one seed reaches — the "what do these two have to do with each other?" question
 ```
 
@@ -1787,15 +1798,17 @@ SUCCESS,command=GRAPH_RECALL,…,payload=<base64>
 
 `GRAPH_SIMILAR` is the other half: not "what is connected to X" but "what else behaves like X",
 scored on shared neighbours (`context`) and shared id words (`lexical`), with the shared contexts
-listed as evidence.
+listed as evidence. A shared neighbour counts more the fewer nodes it has around it, and half as much
+when the two reach it through different relations: being *born in* Italy and being *located in* Italy
+are not the same context.
 
 ```text
 # cat:luna and cat:mia are both siamese and both live in Berlin; no edge joins them
 [cheetah_data/default]> GRAPH_SIMILAR id=cat:luna limit=8
 SUCCESS,command=GRAPH_SIMILAR,id=cat:luna,count=1,truncated=0,payload=<base64>
-# payload decodes to: [{"id":"cat:mia","score":1,"context":1,"lexical":0.333333,
+# payload decodes to: [{"id":"cat:mia","score":1,"context":1,"lexical":0.293896,
 #                       "shared_count":2,"shared":["breed:siamese","city:berlin"]}]
-# context=1: identical neighbourhoods. lexical=0.333: `cat` out of {cat,luna,mia}
+# context=1: identical neighbourhoods. lexical=0.294: `cat` out of {cat,luna,mia}, weighted by rarity
 ```
 
 Free-text seeds need the lexical index, which is maintained automatically on node writes. Candidate
@@ -1814,7 +1827,9 @@ SUCCESS,command=GRAPH_TERM_INDEX,action=rebuild,nodes=6,terms=12,next_cursor=*
 
 Both commands are bounded by `branch_limit` (neighbours read per node and direction) and `budget`
 (edges hydrated in total). Hitting either ends the walk and reports `truncated=1` — a partial answer
-that says so, never a stall. Exact ids and synonym edges keep working without the index; only
+that says so, never a stall. Recall follows the strongest activations first, so what a small budget
+leaves out is the weak end of the answer, and a node reached by several seeds is read and charged
+once. Exact ids and synonym edges keep working without the index; only
 free-text matching depends on it.
 
 Graph statistics can also stream through the reducer language: `PAIR_REDUCE degree|triangle|pagerank_seed <adj-hex-prefix>`
@@ -2382,19 +2397,21 @@ defined in [`src/types.go`](src/types.go) and the traversal logic lives in [`src
   that exist. A node spans `∑_{i=1..pair_index_bytes} 256^i` logical branches (256 when indexing a
   single byte, 256 + 65,536 when indexing two).
 - **Adaptive node storage** (`adaptive_pair_index`, on by default) decouples that logical span from
-  what a node actually costs. Each node file carries a small header and stores its entries either as
-  a sorted, binary-searched list of `[branchKey|entry]` records (sparse nodes) or as the classic
-  direct-mapped array reached by `PairHeaderSize + branchIndex * PairEntrySize` (populated nodes). A
-  node uses a list only when its dense array would exceed `pair_list_max_bytes` (4 KiB), and converts
-  to the array once the list passes that budget. A 1-byte-stride node is 2,828 bytes — already inside
-  one filesystem block — so it stays dense and keeps its original behaviour; the list container
-  therefore applies to 2-byte-stride nodes. That is where it matters, since such a node previously
-  reserved ~707 KB even when holding a handful of children: on a 20k-key benchmark the `pairs/`
-  directory drops from 776.5 MiB to 4.7 MiB apparent (~81–87 MiB to 4.5 MiB actually allocated) and a
-  full-trie enumeration drops from ~1.6–1.9 s to 5 ms, while insert and lookup stay within run-to-run
-  noise. Since a 1-byte-stride database gets no benefit, the savings require `pair_index_bytes = 2`.
-  The stride and the flag are pinned per database in `pairs/format.dat`; changing them requires
-  `RESET_DB`.
+  what a node actually costs. A sparse node is a sorted, binary-searched list of `[branchKey|entry]`
+  records; a populated one becomes the classic direct-mapped array reached by
+  `PairHeaderSize + branchIndex * PairEntrySize`. The list converts once it passes
+  `pair_list_max_bytes` (4 KiB).
+- **Shared node files** (`packed_pair_nodes`, on by default for new databases) hold many of those
+  lists per file. Each node owns a 256-byte slot found by arithmetic from its id, moves to a 1 KiB and
+  then a 4 KiB slot as it grows, and gets a file of its own only when it turns into an array — which
+  at `pair_index_bytes = 1` never happens. One file per node used to exhaust the descriptor limit on
+  graphs of ordinary size: at `pair_index_bytes = 2`, 80,000 edges went from 182,943 files and 775 MiB
+  to 86 files and 110 MiB, and from about 500 to 7,500 edges written per second.
+- Decoded nodes stay in memory within `CHEETAH_PAIR_NODE_CACHE_MB` (64 MiB per database), so a lookup
+  whose path is cached touches neither files nor locks.
+- The stride and both flags are pinned per database in `pairs/format.dat`. A database created with one
+  file per node keeps working that way; `RESET_DB` and a re-ingest adopt the shared files. A server
+  older than this format refuses to open such a database rather than misreading it.
 - **Optional main-key slot files** (`sharded_key_slots`, off by default) split the immutable 48-bit
   absolute key into slot and sequence fields. The allocator keeps one randomly selected lane for
   serial work and activates another only when every active lane is concurrently leased. Each lane

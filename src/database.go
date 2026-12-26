@@ -37,7 +37,9 @@ type Database struct {
 	shardedKeys         *shardedKeyStore
 	valuesTables        sync.Map
 	recycleTables       sync.Map
-	pairTables          sync.Map // Cache per i nodi della TreeTable, ora indicizzata da uint32
+	pairTables          pagedIndex[PairTable] // Nodi della TreeTable per ID (pair_view.go)
+	pairNodes           *pairNodeEnv
+	graphEdges          pagedIndex[graphEdgeMemo] // Archi decodificati, vedi graphGetEdgeByPairKey
 	fileManager         *FileManager
 	pairTableCache      *pairTableCache
 	payloadCache        *payloadCache
@@ -125,7 +127,16 @@ func (c *pairTableCache) OnPairTableOpen(table *PairTable) {
 	victims = c.collectEvictionsLocked()
 	c.mu.Unlock()
 	for _, victim := range victims {
-		victim.ReleaseFile()
+		if victim.tryReleaseFile() {
+			continue
+		}
+		// Occupato: torna in coda. Il tetto si supera di poco e per poco, e il
+		// limiter del file manager resta di guardia.
+		c.mu.Lock()
+		if _, ok := c.entries[victim.id]; !ok {
+			c.entries[victim.id] = c.lru.PushBack(pairTableCacheEntry{id: victim.id, table: victim})
+		}
+		c.mu.Unlock()
 	}
 }
 
@@ -457,6 +468,7 @@ func NewDatabase(name, path string, monitor *ResourceMonitor, cfg DatabaseConfig
 	effective := cfg
 	effective.PairIndexBytes = pairFmt.stride
 	effective.AdaptivePairIndex = pairFmt.adaptive
+	effective.PackedPairNodes = pairFmt.packed
 	effective.PairListMaxBytes = pairFmt.listMaxBytes
 	effective.PairListMaxFillPercent = pairFmt.listMaxFillPct
 	effective.ShardedKeySlots = keyFmt.sharded
@@ -506,6 +518,20 @@ func NewDatabase(name, path string, monitor *ResourceMonitor, cfg DatabaseConfig
 		reducers:           newReducerRegistry(),
 
 		graphQueryCursorKey: cursorKey,
+	}
+	views := &pairViewCache{limit: pairNodeCacheBytesFromEnv(), manager: fileManager, tables: &db.pairTables}
+	db.pairNodes = &pairNodeEnv{
+		manager: fileManager,
+		tracker: db.pairTableCache,
+		dir:     pairDir,
+		opts:    pairNodeFileOptions(codec.branchCount, pairListEligible(codec.branchCount, pairFmt.adaptive, pairFmt.listMaxBytes)),
+		views:   views,
+	}
+	if pairFmt.packed {
+		db.pairNodes.pack, err = openPairPackStore(fileManager, pairDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	db.predictStore = newPredictionManager(path)
 	db.recordStore = newRecordManager(filepath.Join(path, "records"))
@@ -596,14 +622,14 @@ func (db *Database) shutdown() error {
 		}
 		return true
 	})
-	db.pairTables.Range(func(key, value interface{}) bool {
-		if table, ok := value.(interface{ Close() }); ok {
-			table.Close()
-		}
-		return true
+	db.pairTables.each(func(_ uint32, table *PairTable) {
+		table.Close()
 	})
 	if db.fileManager != nil {
 		db.fileManager.Close()
+	}
+	if err := db.pairNodes.pack.saveFree(); err != nil {
+		firstErr = err
 	}
 	db.closeJumpStore()
 	if db.predictStore != nil {
@@ -683,6 +709,9 @@ func (db *Database) loadNextPairTableID() error {
 // consegnarne il primo ID, così un crash può solo bruciare ID mai usati. Una
 // scrittura per ID costava un open+write+close per ogni nodo nuovo del trie.
 func (db *Database) getNewPairTableID() (uint32, error) {
+	if id, ok := db.pairNodes.pack.takeReusableID(); ok {
+		return id, nil
+	}
 	newID := db.nextPairTableID.Add(1) - 1
 	if newID < db.pairTableIDReserved.Load() {
 		return newID, nil
@@ -704,56 +733,24 @@ func (db *Database) getNewPairTableID() (uint32, error) {
 
 // getPairTable ora accetta un uint32 ID.
 func (db *Database) getPairTable(tableID uint32) (*PairTable, error) {
-	if table, ok := db.loadPairTable(tableID); ok {
-		if db.pairTableCache != nil {
+	if table := db.pairTables.load(tableID); table != nil {
+		if db.pairNodes.pack == nil {
 			db.pairTableCache.Touch(table)
 		}
 		return table, nil
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if table, ok := db.loadPairTable(tableID); ok {
-		if db.pairTableCache != nil {
-			db.pairTableCache.Touch(table)
-		}
+	slot := db.pairTables.slot(tableID)
+	if table := slot.Load(); table != nil {
 		return table, nil
 	}
-
-	// Il nome del file +-+ l'ID in esadecimale
-	path := filepath.Join(db.pairDir, fmt.Sprintf("%x.table", tableID))
-	newTable, err := NewPairTable(db.fileManager, db.pairTableCache, tableID, path, db.branchCodec.branchCount, db.adaptivePairs, db.pairListMaxBytes, db.pairListMaxFillPct)
+	table, err := NewPairTable(db.pairNodes, tableID, db.branchCodec.branchCount, db.adaptivePairs, db.pairListMaxBytes, db.pairListMaxFillPct)
 	if err != nil {
 		return nil, err
 	}
-	db.storePairTable(tableID, newTable)
-	if db.pairTableCache != nil {
-		db.pairTableCache.Touch(newTable)
-	}
-	return newTable, nil
-}
-
-func (db *Database) loadPairTable(tableID uint32) (*PairTable, bool) {
-	if table, ok := db.pairTables.Load(tableID); ok {
-		if pt, castOk := table.(*PairTable); castOk {
-			return pt, true
-		}
-	}
-	return nil, false
-}
-
-func (db *Database) storePairTable(tableID uint32, table *PairTable) {
-	db.pairTables.Store(tableID, table)
-}
-
-func (db *Database) closePairTable(tableID uint32, table *PairTable, deleteFile bool) error {
-	if table != nil {
-		table.Close()
-	}
-	if deleteFile {
-		path := filepath.Join(db.pairDir, fmt.Sprintf("%x.table", tableID))
-		return os.Remove(path)
-	}
-	return nil
+	slot.Store(table)
+	return table, nil
 }
 
 func (db *Database) setPairValue(value []byte, absKey uint64, hidden bool) error {
@@ -780,7 +777,10 @@ func (db *Database) insertPairAt(tableID uint32, key []byte, offset int, absKey 
 			return err
 		}
 		nextOffset := offset + len(branch.chunk)
-		entry := branch.entry
+		if nextOffset < len(key) && branch.jump == nil && entryHasChild(branch.entry) {
+			return db.insertPairAt(entryChildID(branch.entry), key, nextOffset, absKey, hidden)
+		}
+		entry := branch.ownedEntry()
 		if nextOffset == len(key) {
 			// Chiave che finisce qui: si accende il terminale sull'entry e si
 			// lascia intatto un eventuale jump, che serve alle chiavi più
@@ -796,9 +796,6 @@ func (db *Database) insertPairAt(tableID uint32, key []byte, offset int, absKey 
 				return err
 			}
 			return nil
-		}
-		if entryHasChild(entry) {
-			return db.insertPairAt(entryChildID(entry), key, nextOffset, absKey, hidden)
 		}
 		jumpID, err := db.createJump(key[nextOffset:], true, absKey, hidden, 0)
 		if err != nil {
@@ -904,9 +901,10 @@ func (db *Database) splitJumpIntoChild(parent *PairTable, branchIndex uint32, en
 	if err := db.insertSuffixWithContinuation(childID, remaining, node.HasTerminal, node.TerminalKey, node.HiddenTerminal, node.NextTableID); err != nil {
 		return 0, err
 	}
-	if err := db.deleteJump(node.ID); err != nil {
-		return 0, err
-	}
+	// Il jump sostituito non si cancella: il suo ID non viene mai riusato e lo
+	// spazio in jumps.bin non si recupera comunque, mentre un lettore già
+	// partito, o un crash prima che questa entry arrivi su disco, lo trovano
+	// ancora intero invece di perdere una chiave che c'era.
 	clearEntryJump(entry)
 	setEntryChild(entry, childID)
 	if err := parent.WriteEntry(branchIndex, entry); err != nil {
@@ -929,7 +927,7 @@ func (db *Database) insertSuffixWithContinuation(tableID uint32, suffix []byte, 
 		if err != nil {
 			return err
 		}
-		entry := branch.entry
+		entry := branch.ownedEntry()
 		nextOffset := offset + len(branch.chunk)
 		if nextOffset == len(suffix) {
 			if hasTerminal {
@@ -1023,22 +1021,24 @@ func entryIsPopulated(entry []byte) bool {
 }
 
 // readBranchEntry legge un ramo risolvendo l'eventuale jump, con i tentativi
-// di ricarica previsti quando il jump store è in scrittura.
+// di ricarica previsti quando il jump store è in scrittura. Entry e jump sono
+// condivisi con la cache: chi modifica l'entry parte da pairBranch.ownedEntry,
+// chi modifica il jump da loadJump.
 func (db *Database) readBranchEntry(table *PairTable, index uint32, label pairWalkLabel) ([]byte, *JumpNode, error) {
 	for retries := 0; retries < maxJumpReloadAttempts; retries++ {
-		entry, err := table.ReadEntry(index)
+		entry, err := table.sharedEntry(index)
 		if err != nil {
 			return nil, nil, err
-		}
-		if len(entry) == 0 {
-			return nil, nil, errPairNotFound
 		}
 		if !entryHasJump(entry) {
 			return entry, nil, nil
 		}
-		node, err := db.loadJump(entryJumpID(entry))
+		node, err := db.sharedJump(entryJumpID(entry))
 		if err != nil {
 			if shouldRetryJump(err) {
+				// Chi ha tolto il jump ha già pubblicato l'entry nuova, o sta
+				// per farlo: gli si lascia il processore.
+				runtime.Gosched()
 				continue
 			}
 			return nil, nil, err
@@ -1074,6 +1074,11 @@ type pairBranch struct {
 	index uint32
 	entry []byte
 	jump  *JumpNode
+}
+
+// ownedEntry è una copia dell'entry da modificare e riscrivere.
+func (b pairBranch) ownedEntry() []byte {
+	return append(make([]byte, 0, PairEntrySize), b.entry...)
 }
 
 func (b pairBranch) populated() bool {
@@ -1159,7 +1164,7 @@ func (db *Database) resolveScanPrefix(prefix []byte, acc *pairScanAccumulator) (
 		path = append(path, chunk...)
 		offset += len(chunk)
 		if offset == targetLen && acc != nil && entryHasTerminal(entry) && acc.shouldInclude(entryIsHidden(entry)) {
-			acc.add(append([]byte{}, path...), decodeAbsoluteKey(entry))
+			acc.add(path, decodeAbsoluteKey(entry))
 		}
 		if entryHasJump(entry) {
 			jumpBytes := node.Bytes
@@ -1187,7 +1192,7 @@ func (db *Database) resolveScanPrefix(prefix []byte, acc *pairScanAccumulator) (
 				offset += len(jumpBytes)
 			}
 			if acc != nil && prefixWithinJump && node.HasTerminal && acc.shouldInclude(node.HiddenTerminal) {
-				acc.add(append([]byte{}, path...), node.TerminalKey)
+				acc.add(path, node.TerminalKey)
 			}
 			if node.NextTableID == 0 {
 				return 0, path, nil, nil
@@ -1234,7 +1239,7 @@ func (db *Database) resolveSummaryPrefix(prefix []byte, acc *pairSummaryAccumula
 		path = append(path, chunk...)
 		offset += len(chunk)
 		if offset == targetLen && entryHasTerminal(entry) && acc.shouldInclude(entryIsHidden(entry)) {
-			if err := db.recordSummaryTerminal(acc, append([]byte{}, path...), decodeAbsoluteKey(entry)); err != nil {
+			if err := db.recordSummaryTerminal(acc, path, decodeAbsoluteKey(entry)); err != nil {
 				return 0, path, nil, err
 			}
 		}
@@ -1264,7 +1269,7 @@ func (db *Database) resolveSummaryPrefix(prefix []byte, acc *pairSummaryAccumula
 				offset += len(jumpBytes)
 			}
 			if prefixWithinJump && node.HasTerminal && acc.shouldInclude(node.HiddenTerminal) {
-				if err := db.recordSummaryTerminal(acc, append([]byte{}, path...), node.TerminalKey); err != nil {
+				if err := db.recordSummaryTerminal(acc, path, node.TerminalKey); err != nil {
 					return 0, path, nil, err
 				}
 			}
@@ -1317,7 +1322,7 @@ func (db *Database) deletePairAt(tableID uint32, key []byte, offset int) (bool, 
 			return false, false, errPairNotFound
 		}
 		nextOffset := offset + len(branch.chunk)
-		entry := branch.entry
+		entry := branch.ownedEntry()
 		if nextOffset == len(key) {
 			// Simmetrico all'inserimento: si spegne solo il terminale, jump e
 			// figlio restano a servire le chiavi più lunghe.
@@ -1353,17 +1358,22 @@ func (db *Database) deletePairAt(tableID uint32, key []byte, offset int) (bool, 
 			if !deleted {
 				return false, false, errPairNotFound
 			}
+			// I nodi superati si cancellano dopo aver riscritto il genitore:
+			// prima, chi legge finirebbe in un sottoalbero già vuoto.
+			var tables, jumps []uint32
 			if childEmpty {
-				if err := db.deletePairTable(childID); err != nil {
-					return false, false, err
-				}
+				tables = []uint32{childID}
 				clearEntryChild(entry)
 			} else {
-				if err := db.promoteChildToJump(tableID, branch.index, entry); err != nil {
+				tables, jumps, err = db.promoteChildToJump(entry)
+				if err != nil {
 					return false, false, err
 				}
 			}
 			if err := table.WriteEntry(branch.index, entry); err != nil {
+				return false, false, err
+			}
+			if err := db.discardPairNodes(table, tables, jumps); err != nil {
 				return false, false, err
 			}
 			empty, err := table.IsEmpty()
@@ -1394,11 +1404,11 @@ func (db *Database) deleteWithinJump(parent *PairTable, branchIndex uint32, entr
 		node.HasTerminal = false
 		node.HiddenTerminal = false
 		if !node.HasTerminal && node.NextTableID == 0 {
-			if err := db.deleteJump(node.ID); err != nil {
-				return false, false, err
-			}
 			clearEntryJump(entry)
 			if err := parent.WriteEntry(branchIndex, entry); err != nil {
+				return false, false, err
+			}
+			if err := db.deleteJump(node.ID); err != nil {
 				return false, false, err
 			}
 			empty, err := parent.IsEmpty()
@@ -1422,18 +1432,18 @@ func (db *Database) deleteWithinJump(parent *PairTable, branchIndex uint32, entr
 	if !deleted {
 		return false, false, errPairNotFound
 	}
-	if childEmpty {
-		if err := db.deletePairTable(node.NextTableID); err != nil {
-			return false, false, err
-		}
-		node.NextTableID = 0
+	if !childEmpty {
+		// Il jump non è cambiato: porta ancora allo stesso figlio.
+		return true, false, nil
 	}
-	if !node.HasTerminal && node.NextTableID == 0 {
-		if err := db.deleteJump(node.ID); err != nil {
-			return false, false, err
-		}
+	childID := node.NextTableID
+	node.NextTableID = 0
+	if !node.HasTerminal {
 		clearEntryJump(entry)
 		if err := parent.WriteEntry(branchIndex, entry); err != nil {
+			return false, false, err
+		}
+		if err := db.discardPairNodes(parent, []uint32{childID}, []uint32{node.ID}); err != nil {
 			return false, false, err
 		}
 		empty, err := parent.IsEmpty()
@@ -1445,23 +1455,17 @@ func (db *Database) deleteWithinJump(parent *PairTable, branchIndex uint32, entr
 	if err := db.writeJump(node); err != nil {
 		return false, false, err
 	}
-	return true, false, nil
+	return true, false, db.deletePairTable(childID)
 }
 
-func (db *Database) promoteChildToJump(parentTableID uint32, branchIndex uint32, entry []byte) error {
-	if !entryHasChild(entry) {
+// discardPairNodes cancella nodi e jump a cui parent non porta più. La sua
+// entry aggiornata esce per prima: in caso di crash deve restare indicato
+// qualcosa che esiste ancora.
+func (db *Database) discardPairNodes(parent *PairTable, tables, jumps []uint32) error {
+	if len(tables)+len(jumps) == 0 {
 		return nil
 	}
-	childID := entryChildID(entry)
-	path, hasTerminal, terminalHidden, terminalKey, nextTableID, tables, jumps, ok, err := db.collectSingleBranchPath(childID)
-	if err != nil || !ok {
-		return err
-	}
-	if len(path) == 0 {
-		return nil
-	}
-	jumpID, err := db.createJump(path, hasTerminal, terminalKey, terminalHidden, nextTableID)
-	if err != nil {
+	if err := parent.settle(); err != nil {
 		return err
 	}
 	for _, id := range tables {
@@ -1469,14 +1473,33 @@ func (db *Database) promoteChildToJump(parentTableID uint32, branchIndex uint32,
 			return err
 		}
 	}
-	for _, jumpID := range jumps {
-		if err := db.deleteJump(jumpID); err != nil {
+	for _, id := range jumps {
+		if err := db.deleteJump(id); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// promoteChildToJump collassa in un jump il figlio di entry, se da lì in giù c'è
+// un cammino solo. Aggiorna entry e restituisce i nodi e i jump che il
+// chiamante deve cancellare dopo averla scritta.
+func (db *Database) promoteChildToJump(entry []byte) ([]uint32, []uint32, error) {
+	if !entryHasChild(entry) {
+		return nil, nil, nil
+	}
+	childID := entryChildID(entry)
+	path, hasTerminal, terminalHidden, terminalKey, nextTableID, tables, jumps, ok, err := db.collectSingleBranchPath(childID)
+	if err != nil || !ok || len(path) == 0 {
+		return nil, nil, err
+	}
+	jumpID, err := db.createJump(path, hasTerminal, terminalKey, terminalHidden, nextTableID)
+	if err != nil {
+		return nil, nil, err
+	}
 	clearEntryChild(entry)
 	setEntryJump(entry, jumpID)
-	return nil
+	return tables, jumps, nil
 }
 
 func (db *Database) collectSingleBranchPath(tableID uint32) ([]byte, bool, bool, uint64, uint32, []uint32, []uint32, bool, error) {
@@ -1504,7 +1527,7 @@ func (db *Database) collectSingleBranchPath(tableID uint32) ([]byte, bool, bool,
 				// zero or multiple populated branches: not a single-branch path.
 				return nil, false, false, 0, 0, nil, nil, false, nil
 			}
-			branchEntry, err := table.ReadEntry(branchIndex)
+			branchEntry, err := table.sharedEntry(branchIndex)
 			if err != nil {
 				return nil, false, false, 0, 0, nil, nil, false, err
 			}
@@ -1531,7 +1554,7 @@ func (db *Database) collectSingleBranchPath(tableID uint32) ([]byte, bool, bool,
 			}
 			if entryHasJump(branchEntry) {
 				jumpID := entryJumpID(branchEntry)
-				node, err := db.loadJump(jumpID)
+				node, err := db.sharedJump(jumpID)
 				if err != nil {
 					if shouldRetryJump(err) {
 						retry = true
@@ -1853,6 +1876,7 @@ func (db *Database) ExecuteCommand(line string) (string, error) {
 			err = nil
 			break
 		}
+		db.graphCache.flushPending()
 		count := db.fileManager.ForceCheckpoint(cpOpts)
 		response = fmt.Sprintf("SUCCESS,file_checkpoint_flushed=%d", count)
 	default:
@@ -1888,14 +1912,15 @@ func normalizeCommandResponse(response string) string {
 }
 
 func (db *Database) deletePairTable(tableID uint32) error {
-	// Rimuove dalla cache
-	var pt *PairTable
-	if table, ok := db.pairTables.LoadAndDelete(tableID); ok {
-		if cast, castOk := table.(*PairTable); castOk {
-			pt = cast
-		}
+	table, err := db.getPairTable(tableID)
+	if err != nil {
+		return err
 	}
-	return db.closePairTable(tableID, pt, true)
+	if err := table.remove(); err != nil {
+		return err
+	}
+	db.pairTables.slot(tableID).Store(nil)
+	return nil
 }
 
 func (db *Database) PairScan(prefix []byte, limit int, cursor []byte) ([]PairScanResult, []byte, error) {
@@ -1978,34 +2003,10 @@ func (db *Database) PairSummaryWithOptions(prefix []byte, depthLimit int, branch
 	return acc.finalize(), nil
 }
 
-type pairScanTask struct {
-	tableID uint32
-	prefix  []byte
-	cursor  []byte
-	// partial contiene i byte di prefisso non ancora consumati perché il
-	// prefisso finisce a metà chunk (possibile solo con stride 2). Filtra i
-	// rami del nodo iniziale; i task figli lo lasciano vuoto.
-	partial []byte
-}
-
 type pairSummaryTask struct {
 	tableID uint32
 	path    []byte
 	partial []byte
-}
-
-// branchMatchesPartial dice se un ramo va visitato quando restano byte di
-// prefisso da consumare a metà chunk. Con stride 2 un prefisso di lunghezza
-// dispari finisce fra i due byte di un ramo: i rami da 1 byte devono
-// coincidere con il resto, quelli da 2 byte devono iniziare con esso.
-func branchMatchesPartial(chunk []byte, partial []byte) bool {
-	if len(partial) == 0 {
-		return true
-	}
-	if len(chunk) < len(partial) {
-		return false
-	}
-	return bytes.HasPrefix(chunk, partial)
 }
 
 func comparePrefixToCursor(prefix []byte, cursor []byte) int {
@@ -2065,11 +2066,15 @@ type pairScanAccumulator struct {
 	cursor        []byte
 	limit         int
 	includeHidden bool
-	mu            sync.Mutex
-	top           pairScanTopHeap
-	// cutoff è una copia della chiave più grande fra quelle tenute, pubblicata
-	// solo quando il buffer è pieno.
-	cutoff atomic.Pointer[[]byte]
+	// top è in ordine crescente finché le chiavi arrivano in ordine, cioè quasi
+	// sempre: la visita è ordinata. Un nodo con rami di larghezza diversa può
+	// consegnarne una più piccola dell'ultima, e da quel momento (heaped) top
+	// diventa uno heap.
+	top    pairScanTopHeap
+	heaped bool
+	// cutoff è la chiave più grande fra quelle tenute, solo a buffer pieno.
+	cutoff []byte
+	arena  []byte
 }
 
 // pairScanTopHeap è un max-heap sulle chiavi: la radice è la più grande fra
@@ -2203,30 +2208,45 @@ func (a *pairScanAccumulator) add(value []byte, key uint64) {
 	if len(a.cursor) > 0 && bytes.Compare(value, a.cursor) <= 0 {
 		return
 	}
-	if a.shouldPrune(value) {
+	if a.cutoff != nil && bytes.Compare(value, a.cutoff) >= 0 {
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	item := PairScanResult{Value: a.keep(value), Key: key}
 	capacity := a.capacity()
-	if capacity > 0 && len(a.top) >= capacity && bytes.Compare(value, a.top[0].Value) >= 0 {
+	n := len(a.top)
+	if !a.heaped && (n == 0 || bytes.Compare(a.top[n-1].Value, value) < 0) {
+		// Con un cutoff si arriva qui solo per chiavi più piccole dell'ultima,
+		// quindi il buffer non è pieno.
+		a.top = append(a.top, item)
+		if capacity > 0 && n+1 == capacity {
+			a.cutoff = item.Value
+		}
 		return
 	}
-	heap.Push(&a.top, PairScanResult{Value: append([]byte{}, value...), Key: key})
+	if !a.heaped {
+		a.heaped = true
+		heap.Init(&a.top)
+	}
+	heap.Push(&a.top, item)
 	if capacity > 0 && len(a.top) > capacity {
 		heap.Pop(&a.top)
 	}
-	a.publishCutoffLocked()
+	if capacity > 0 && len(a.top) == capacity {
+		a.cutoff = a.top[0].Value
+	}
 }
 
-func (a *pairScanAccumulator) publishCutoffLocked() {
-	capacity := a.capacity()
-	if capacity == 0 || len(a.top) < capacity {
-		a.cutoff.Store(nil)
-		return
+// keep copia la chiave in un blocco comune alla pagina: il chiamante riusa il
+// buffer del percorso, e un'allocazione per chiave era la voce più grossa di
+// uno scan.
+func (a *pairScanAccumulator) keep(value []byte) []byte {
+	if cap(a.arena)-len(a.arena) < len(value) {
+		size := min(max(2*cap(a.arena), 256), 16<<10)
+		a.arena = make([]byte, 0, max(size, len(value)))
 	}
-	cutoff := append([]byte{}, a.top[0].Value...)
-	a.cutoff.Store(&cutoff)
+	from := len(a.arena)
+	a.arena = append(a.arena, value...)
+	return a.arena[from:len(a.arena):len(a.arena)]
 }
 
 // shouldPrune dice se il sottoalbero che parte da value si può saltare: tutte
@@ -2235,11 +2255,7 @@ func (a *pairScanAccumulator) publishCutoffLocked() {
 // pagina. Il cutoff può solo scendere, quindi una potatura resta valida anche
 // dopo che il buffer si è ristretto.
 func (a *pairScanAccumulator) shouldPrune(value []byte) bool {
-	cutoff := a.cutoff.Load()
-	if cutoff == nil {
-		return false
-	}
-	return bytes.Compare(value, *cutoff) > 0
+	return a.cutoff != nil && bytes.Compare(value, a.cutoff) > 0
 }
 
 func (a *pairScanAccumulator) shouldInclude(hidden bool) bool {
@@ -2247,16 +2263,15 @@ func (a *pairScanAccumulator) shouldInclude(hidden bool) bool {
 }
 
 func (a *pairScanAccumulator) finalize(limit int) ([]PairScanResult, []byte) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	if len(a.top) == 0 {
 		return []PairScanResult{}, nil
 	}
-	results := make([]PairScanResult, len(a.top))
-	copy(results, a.top)
-	sort.Slice(results, func(i, j int) bool {
-		return bytes.Compare(results[i].Value, results[j].Value) < 0
-	})
+	results := []PairScanResult(a.top)
+	if a.heaped {
+		sort.Slice(results, func(i, j int) bool {
+			return bytes.Compare(results[i].Value, results[j].Value) < 0
+		})
+	}
 	hasMore := limit > 0 && len(results) > limit
 	if limit > 0 && limit < len(results) {
 		results = results[:limit]
@@ -2281,48 +2296,107 @@ func (a *pairScanAccumulator) finalize(limit int) ([]PairScanResult, []byte) {
 // deve comunque attraversare tutto, resta parallelo
 // (parallelSummarizePairEntries).
 func (db *Database) collectPairEntries(tableID uint32, prefix []byte, partial []byte, acc *pairScanAccumulator) error {
-	var cursor []byte
-	if len(acc.cursor) > 0 {
-		cursor = append([]byte{}, acc.cursor...)
-	}
-	return db.walkPairTable(pairScanTask{
-		tableID: tableID,
-		prefix:  append([]byte{}, prefix...),
-		cursor:  cursor,
-		partial: append([]byte{}, partial...),
-	}, acc)
+	// Il percorso è un solo buffer riusato lungo tutta la visita, con un po' di
+	// spazio per scendere senza riallocarlo.
+	path := append(make([]byte, 0, len(prefix)+64), prefix...)
+	return db.walkPairTable(tableID, path, acc.cursor, partial, acc)
 }
 
-// orderedBranches restituisce i rami popolati in ordine di chiave. Gli indici
-// arrivano già ordinati per posizione, che coincide con l'ordine
-// lessicografico finché i chunk di un nodo hanno tutti la stessa larghezza; in
-// un nodo misto (stride 2 con un ramo corto lasciato da uno split di jump) no,
-// perché i rami da 1 byte occupano comunque gli indici bassi.
-func (db *Database) orderedBranches(indices []uint32) []pairBranchChunk {
-	branches := make([]pairBranchChunk, 0, len(indices))
-	mixed := false
-	narrow := db.branchCodec.offsets[db.branchCodec.chunkBytes]
-	for _, index := range indices {
-		chunk, ok := db.branchCodec.decode(index)
-		if !ok {
-			continue
-		}
-		if int(index) < narrow {
-			mixed = true
-		}
-		branches = append(branches, pairBranchChunk{index: index, chunk: chunk})
+// eachBranch passa a fn i rami popolati di un nodo in ordine di chiave. partial
+// limita la visita ai rami che proseguono un prefisso finito a metà chunk,
+// lower salta quelli che precedono un cursore: in entrambi i casi i rami esclusi
+// non vengono nemmeno letti, il che su un nodo da 65.792 rami è quasi tutto.
+//
+// Gli indici sono già ordinati per posizione, che coincide con l'ordine
+// lessicografico finché i chunk di un nodo hanno tutti la stessa larghezza. Un
+// nodo misto (stride 2 con un ramo corto lasciato da uno split di jump) ha i
+// rami da 1 byte negli indici bassi: si leggono per primi e si intercalano.
+func (db *Database) eachBranch(table *PairTable, partial, lower []byte, fn func(index uint32, entry []byte) (bool, error)) error {
+	view, err := table.snapshot()
+	if err != nil {
+		return err
 	}
-	if mixed && narrow > 0 {
-		sort.Slice(branches, func(i, j int) bool {
-			return bytes.Compare(branches[i].chunk, branches[j].chunk) < 0
-		})
+	codec := &db.branchCodec
+	narrow := uint32(codec.offsets[codec.chunkBytes])
+	from, to := narrow, uint32(codec.branchCount)
+	first, last := uint32(0), narrow // rami corti
+	if codec.chunkBytes == 1 {
+		if len(lower) > 0 {
+			from = uint32(lower[0])
+		}
+	} else {
+		if len(partial) > 0 {
+			first, last = uint32(partial[0]), uint32(partial[0])+1
+			from = narrow + uint32(partial[0])<<8
+			to = from + 256
+		}
+		if len(lower) > 0 {
+			first = max(first, uint32(lower[0]))
+			at := narrow + uint32(lower[0])<<8
+			if len(lower) > 1 {
+				at += uint32(lower[1])
+			}
+			from = max(from, at)
+		}
 	}
-	return branches
+
+	var fnErr error
+	visit := func(index uint32, entry []byte) bool {
+		more, err := fn(index, entry)
+		if err != nil {
+			fnErr = err
+			return false
+		}
+		return more
+	}
+	type shortBranch struct {
+		index uint32
+		entry []byte
+	}
+	var shorts []shortBranch
+	if err := table.eachViewEntry(view, first, last, func(index uint32, entry []byte) bool {
+		shorts = append(shorts, shortBranch{index, entry})
+		return true
+	}); err != nil {
+		return err
+	}
+	done := false
+	err = table.eachViewEntry(view, from, to, func(index uint32, entry []byte) bool {
+		for len(shorts) > 0 && shorts[0].index <= (index-narrow)>>8 {
+			if !visit(shorts[0].index, shorts[0].entry) {
+				done = true
+				return false
+			}
+			shorts = shorts[1:]
+		}
+		done = !visit(index, entry)
+		return !done
+	})
+	if err != nil {
+		return err
+	}
+	for _, short := range shorts {
+		if done || !visit(short.index, short.entry) {
+			break
+		}
+	}
+	return fnErr
 }
 
-type pairBranchChunk struct {
-	index uint32
-	chunk []byte
+// resolveBranch completa un'entry letta da eachBranch con il suo jump. Se il
+// jump non c'è più il nodo è cambiato sotto la visita, e il ramo si rilegge.
+func (db *Database) resolveBranch(table *PairTable, index uint32, entry []byte) ([]byte, *JumpNode, error) {
+	if !entryHasJump(entry) {
+		return entry, nil, nil
+	}
+	node, err := db.sharedJump(entryJumpID(entry))
+	if err == nil {
+		return entry, node, nil
+	}
+	if !shouldRetryJump(err) {
+		return nil, nil, err
+	}
+	return db.readBranchEntry(table, index, pairWalkLabel{op: "walk", table: table.id})
 }
 
 // summaryQueuePerWorker bounds the summary task queue per worker; see
@@ -2403,93 +2477,42 @@ func (db *Database) walkPairSummary(
 	}
 	table, err := db.getPairTable(task.tableID)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return err
 	}
-	indices, err := table.PopulatedBranchIndices()
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	for _, branch := range indices {
+	path := append(make([]byte, 0, len(task.path)+64), task.path...)
+	return db.eachBranch(table, task.partial, nil, func(index uint32, entry []byte) (bool, error) {
 		if abort != nil && abort.Load() {
-			return nil
+			return false, nil
 		}
-		var entry []byte
-		var node *JumpNode
-		ready := false
-		for attempts := 0; attempts < maxJumpReloadAttempts; attempts++ {
-			entry, err = table.ReadEntry(branch)
-			if err != nil {
-				return err
-			}
-			if len(entry) == 0 || (!entryHasTerminal(entry) && !entryHasChild(entry) && !entryHasJump(entry)) {
-				ready = true
-				break
-			}
-			if entryHasJump(entry) {
-				node, err = db.loadJump(entryJumpID(entry))
-				if err != nil {
-					if shouldRetryJump(err) {
-						continue
-					}
-					return err
-				}
-			}
-			ready = true
-			break
+		entry, node, err := db.resolveBranch(table, index, entry)
+		if err != nil {
+			return false, err
 		}
-		if !ready {
-			return fmt.Errorf("jump reload limit exceeded (summary walk table=%d branch=%d)", task.tableID, branch)
-		}
-		if len(entry) == 0 || (!entryHasTerminal(entry) && !entryHasChild(entry) && !entryHasJump(entry)) {
-			continue
-		}
-		chunk, ok := db.branchCodec.decode(branch)
-		if !ok {
-			continue
-		}
-		if !branchMatchesPartial(chunk, task.partial) {
-			continue
-		}
-		value := append(append([]byte{}, task.path...), chunk...)
+		value := db.branchCodec.appendChunk(path, index)
 		if entryHasTerminal(entry) && acc.shouldInclude(entryIsHidden(entry)) {
-			key := decodeAbsoluteKey(entry)
-			if key != 0 {
+			if key := decodeAbsoluteKey(entry); key != 0 {
 				if err := db.recordSummaryTerminal(acc, value, key); err != nil {
-					return err
+					return false, err
 				}
 			}
 		}
-		if entryHasChild(entry) {
-			childID := entryChildID(entry)
-			if childID == 0 {
-				continue
-			}
-			if err := enqueue(pairSummaryTask{tableID: childID, path: value}); err != nil {
-				return err
-			}
-		}
-		if entryHasJump(entry) {
-			extended := append(append([]byte{}, value...), node.Bytes...)
+		next := uint32(0)
+		if node != nil {
+			value = append(value, node.Bytes...)
 			if node.HasTerminal && acc.shouldInclude(node.HiddenTerminal) {
-				if err := db.recordSummaryTerminal(acc, extended, node.TerminalKey); err != nil {
-					return err
+				if err := db.recordSummaryTerminal(acc, value, node.TerminalKey); err != nil {
+					return false, err
 				}
 			}
-			if node.NextTableID != 0 {
-				if err := enqueue(pairSummaryTask{tableID: node.NextTableID, path: extended}); err != nil {
-					return err
-				}
-			}
-			continue
+			next = node.NextTableID
+		} else if entryHasChild(entry) {
+			next = entryChildID(entry)
 		}
-	}
-	return nil
+		if next == 0 {
+			return true, nil
+		}
+		return true, enqueue(pairSummaryTask{tableID: next, path: append([]byte(nil), value...)})
+	})
 }
 
 func (db *Database) recordSummaryTerminal(acc *pairSummaryAccumulator, path []byte, key uint64) error {
@@ -2501,10 +2524,9 @@ func (db *Database) recordSummaryTerminal(acc *pairSummaryAccumulator, path []by
 	return nil
 }
 
-func (db *Database) walkPairTable(task pairScanTask, acc *pairScanAccumulator) error {
-	cursor := task.cursor
-	if len(cursor) > 0 && len(task.prefix) > 0 {
-		cmp := comparePrefixToCursor(task.prefix, cursor)
+func (db *Database) walkPairTable(tableID uint32, path, cursor, partial []byte, acc *pairScanAccumulator) error {
+	if len(cursor) > 0 && len(path) > 0 {
+		cmp := comparePrefixToCursor(path, cursor)
 		if cmp < 0 {
 			return nil
 		}
@@ -2512,106 +2534,54 @@ func (db *Database) walkPairTable(task pairScanTask, acc *pairScanAccumulator) e
 			cursor = nil
 		}
 	}
-	table, err := db.getPairTable(task.tableID)
+	table, err := db.getPairTable(tableID)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return err
 	}
-	indices, err := table.PopulatedBranchIndices()
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+	var lower []byte
+	if len(cursor) > 0 {
+		lower = cursor[len(path):]
 	}
-	for _, branch := range db.orderedBranches(indices) {
-		var entry []byte
-		var node *JumpNode
-		ready := false
-		for attempts := 0; attempts < maxJumpReloadAttempts; attempts++ {
-			entry, err = table.ReadEntry(branch.index)
-			if err != nil {
-				return err
-			}
-			if !entryIsPopulated(entry) {
-				ready = true
-				break
-			}
-			if entryHasJump(entry) {
-				node, err = db.loadJump(entryJumpID(entry))
-				if err != nil {
-					if shouldRetryJump(err) {
-						continue
-					}
-					return err
-				}
-			}
-			ready = true
-			break
-		}
-		if !ready {
-			return fmt.Errorf("jump reload limit exceeded (scan walk table=%d branch=%d)", task.tableID, branch.index)
-		}
-		if !entryIsPopulated(entry) {
-			continue
-		}
-		if !branchMatchesPartial(branch.chunk, task.partial) {
-			continue
-		}
-		value := append(append([]byte{}, task.prefix...), branch.chunk...)
+	return db.eachBranch(table, partial, lower, func(index uint32, entry []byte) (bool, error) {
+		value := db.branchCodec.appendChunk(path, index)
 		// Ogni chiave sotto questo ramo inizia per value, e i rami successivi
 		// sono ancora più grandi: superato il cutoff della pagina il nodo è
 		// finito.
 		if acc.shouldPrune(value) {
-			break
+			return false, nil
 		}
-		childCursor := cursor
-		if childCursor != nil {
-			var skip bool
-			childCursor, skip = nextCursorForPrefix(value, childCursor)
-			if skip {
-				continue
-			}
+		childCursor, skip := nextCursorForPrefix(value, cursor)
+		if skip {
+			return true, nil
+		}
+		entry, node, err := db.resolveBranch(table, index, entry)
+		if err != nil {
+			return false, err
 		}
 		if entryHasTerminal(entry) && acc.shouldInclude(entryIsHidden(entry)) {
 			acc.add(value, decodeAbsoluteKey(entry))
 		}
-		if entryHasJump(entry) {
-			extended := append(append([]byte{}, value...), node.Bytes...)
-			if acc.shouldPrune(extended) {
-				continue
+		if node == nil {
+			if !entryHasChild(entry) {
+				return true, nil
 			}
-			if node.HasTerminal && acc.shouldInclude(node.HiddenTerminal) {
-				acc.add(extended, node.TerminalKey)
-			}
-			jumpCursor := childCursor
-			if jumpCursor != nil {
-				var skip bool
-				jumpCursor, skip = nextCursorForPrefix(extended, jumpCursor)
-				if skip {
-					continue
-				}
-			}
-			if node.NextTableID != 0 {
-				if err := db.walkPairTable(pairScanTask{tableID: node.NextTableID, prefix: extended, cursor: jumpCursor}, acc); err != nil {
-					return err
-				}
-			}
-			continue
+			return true, db.walkPairTable(entryChildID(entry), value, childCursor, nil, acc)
 		}
-		if entryHasChild(entry) {
-			childID := entryChildID(entry)
-			if childID == 0 {
-				continue
-			}
-			if err := db.walkPairTable(pairScanTask{tableID: childID, prefix: value, cursor: childCursor}, acc); err != nil {
-				return err
-			}
+		value = append(value, node.Bytes...)
+		if acc.shouldPrune(value) {
+			return true, nil
 		}
-	}
-	return nil
+		if node.HasTerminal && acc.shouldInclude(node.HiddenTerminal) {
+			acc.add(value, node.TerminalKey)
+		}
+		if node.NextTableID == 0 {
+			return true, nil
+		}
+		if childCursor, skip = nextCursorForPrefix(value, childCursor); skip {
+			return true, nil
+		}
+		return true, db.walkPairTable(node.NextTableID, value, childCursor, nil, acc)
+	})
 }
 
 func parsePairScanArgs(fields []string) ([]byte, int, []byte, bool, string, error) {

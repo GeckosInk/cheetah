@@ -179,26 +179,45 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   rather than serial work. `main_keys.format.dat` pins enabled/width at creation and an incompatible
   reopen is refused; rebuild with `RESET_DB`. Slot bits are 1..16 (default 12), and key zero remains
   the global sentinel.
-- **Pair-node files are self-describing and adaptive.** Each `pairs/<hexid>.table` begins with a
+- **Trie nodes live in shared pack files, or one file each, pinned at creation.** `packed_pair_nodes`
+  (default on, needs `adaptive_pair_index`) stores nodes in `pairs/pack<class>_<hexseg>.bin`
+  ([`pair_pack.go`](src/pair_pack.go)): the node id gives segment and offset of a 256-byte primary
+  slot, and a node that outgrows it moves to a 1 KiB, then 4 KiB slot, leaving a redirect behind. Past
+  that it becomes DENSE and owns `pairs/<hexid>.table`. The choice is the **magic** of
+  `pairs/format.dat` (`"CHPK"` packed, `"CHPF"` one file per node), so an older server refuses a packed
+  database instead of reading it as empty, and an existing database keeps its layout until `RESET_DB`.
+- **Pack slots carry their owner, and the order of writes is the crash contract.** Sector flushes are
+  asynchronous, so: every slot size divides the 4 KiB sector (a node reaches disk whole or not at all);
+  header and body go in one write; a moved node's new slot is flushed before its redirect, and the
+  redirect before the old slot is reused; a parent's entry is flushed (`PairTable.settle`) before the
+  child or jump it pointed to is erased. A slot whose owner is another node reads as empty, never as
+  borrowed keys. Freed node ids go to `pack.free` on clean close and are reused only after the next
+  open, because a reader in flight may still hold one; the file is deleted as soon as it is read.
+- **A node with its own file is self-describing and adaptive.** `pairs/<hexid>.table` begins with a
   `PairHeaderSize` (12-byte) header (`"CHPT"`, version, mode, keyWidth, entry count —
   [`types.go`](src/types.go)) followed by either a sorted, binary-searched **LIST** body of
   `[branchKey|entry]` records (sparse nodes) or a direct-mapped **DENSE** array at
-  `PairHeaderSize + branchIndex*PairEntrySize`. The 11-byte `PairEntry` layout is unchanged — only its
-  container adapts. All of this is encapsulated in [`tables.go`](src/tables.go); callers keep addressing
+  `PairHeaderSize + branchIndex*PairEntrySize`. The 11-byte `PairEntry` layout is the same in every
+  container. All of this is encapsulated in [`tables.go`](src/tables.go); callers keep addressing
   entries by branch index.
-- **A node uses LIST only when its dense form exceeds `pair_list_max_bytes`.** `NewPairTable` computes
-  `denseBytes = PairHeaderSize + branchCount*PairEntrySize` and sets `listEligible` only when that
-  exceeds the budget. A 1-byte-stride node is **2,828 B** — already inside one 4 KiB filesystem block
-  — so it is DENSE from creation (and preallocated) even with adaptive indexing on: listing it would
-  save no space and only add search cost. In practice LIST applies to **2-byte-stride nodes only**.
-  An eligible node densifies once it passes the byte budget, and never de-densifies.
-  `pair_list_max_fill_percent` is an **optional** extra cap (percentage of branch capacity, default
-  **0 = off**); at the default 4 KiB budget it can never bind, since 1% of 65,792 is 657 against a
-  byte capacity of 292.
+- **LIST or DENSE.** In a packed database every node starts as LIST and densifies when it passes
+  `pair_list_max_bytes` or the largest slot (291 records at stride 2); at stride 1 all 256 branches fit
+  a slot, so a node never densifies. With one file per node LIST is used only when the dense form
+  exceeds the budget: a stride-1 node is **2,828 B**, already inside one filesystem block, so there it
+  is DENSE from creation. A node never de-densifies. `pair_list_max_fill_percent` is an **optional**
+  extra cap (percentage of branch capacity, default **0 = off**) that cannot bind at the default budget.
+- **Trie reads come from immutable in-memory views; never modify an entry you were handed.**
+  `PairTable.sharedEntry`/`eachEntry` return slices of the published [`pairNodeView`](src/pair_view.go).
+  Writers build a new body (or a new 256-entry page of a DENSE node) and publish it with an atomic
+  store, so a reader keeps a consistent older version without a lock. Code that wants to edit an entry
+  takes a copy through `ReadEntry` or `pairBranch.ownedEntry`. The same holds for `sharedJump`
+  (`loadJump` clones). Views are bounded per database by `CHEETAH_PAIR_NODE_CACHE_MB` and evicted
+  second-chance; under memory pressure the budget drops to a quarter.
 - **A dense node file is sparse: never bulk-`ReadAt` the whole span in one call.**
   [`ManagedFile.ReadAt`](src/file_manager.go) stops at the first sector entirely past EOF, so a single
-  read across a hole silently truncates and hides every later entry. Use
-  [`readSpanTolerant`](src/tables.go), which reads one sector at a time and tolerates `io.EOF`.
+  read across a hole silently truncates and hides every later entry. Use `ManagedFile.readThrough`,
+  which reads missing bytes as zero, sees dirty cached sectors, and does not load sectors into the
+  cache.
 - **The payload cache's two ceilings are independent, and with small payloads the entry count is the
   one that binds.** `payload_cache_entries` (16 384) and `payload_cache_bytes` (64 MiB) are separate
   limits, so a workload of small records — graph edges and adjacency rows are the smallest this
@@ -232,11 +251,11 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   `PAIR_SET` on a fresh key (392 µs → 32 µs once removed).
 - **Read paths must not take a database-wide lock.** Three did, and with them eight connections read
   *slower* than one: `loadJump` under `jumpMu`, the payload LRU under one mutex, and
-  `pairTableCache.Touch` on every node visit. Now the jump cache and payload cache are sharded
-  (32 / 16 shards) and `loadJump`'s hit path takes only a shard read lock — fills and refreshes still
-  happen under `jumpMu`, after the file write, which is what keeps the cache coherent with
-  `jumps.bin`; `db.jumpNodes` is an `atomic.Pointer` because it is read without `jumpMu`. LRU
-  "move to front" for jumps and open pair tables is rate-limited to once per 50 ms per entry.
+  `pairTableCache.Touch` on every node visit. Now the payload cache is sharded (16
+  shards), trie nodes are lock-free views, and jump nodes sit in a direct-mapped array of atomic
+  pointers — fills and refreshes still happen under `jumpMu`, after the file write, which is what keeps
+  it coherent with `jumps.bin`; `db.jumpNodes` is an `atomic.Pointer` because it is read without
+  `jumpMu`. LRU "move to front" for open pair tables is rate-limited to once per 50 ms per entry.
   A new cache on a read path should follow the same shape: shard it, and keep the exact-LRU
   bookkeeping off the hit path.
 - **Bookkeeping timestamps use the coarse clock.** `coarseNowNanos` ([`file_manager.go`](src/file_manager.go),
@@ -383,6 +402,26 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   `\x07gc:` to the graph association cache ([`graph_cache.go`](src/graph_cache.go)), and `\x08ri:`
   to record secondary indexes, alongside the five graph prefixes. Never emit user keys under any of
   them; both binder codecs enforce the same range.
+- **Activation that passes through a hub is damped; activation leaving a seed is not.**
+  `graphRecallFanFactor` multiplies what a pass-through node forwards by `sqrt(8/degree)` above
+  `graphRecallFreeFan` (8) links. Origins and synonym edges are exempt, so a one-hop recall stays
+  exactly seed × decay × edge, which clients using the graph as an inverted index rely on.
+- **Recall must give the same answer to the same question.** The frontier is expanded strongest first
+  with ties broken by id, a node's links are read and charged to `budget` once however many seeds
+  reach it, and `GRAPH_SIMILAR` visits peers in sorted order. Never let map iteration decide who gets
+  the last of the budget.
+- **Decoded edges are memoised by their bytes.** `graphEdgeMemo` ([`graph.go`](src/graph.go), 16,384
+  slots by absolute key) skips the JSON decode when the payload is byte-identical to the one it came
+  from, so it needs no invalidation. The decoded `Props` map and `Confidence` pointer are therefore
+  **shared**: replace them on a record, never write through them.
+- **A shortcut never counts as evidence for itself.** `graphRecallRun.discovered` refuses any path
+  that crosses a `Cached` step and stores the strength of the path alone, without the seed's own
+  score. Recording what a recall was just fed made memories permanent and discounted them twice.
+- **Association-cache counters are written behind; new rows are written through.** Reinforcement and
+  hits update `graphCacheStripe.pending` in memory; the stripe writes itself out at 128 rows, and the
+  maintainer, `FILE_CHECKPOINT` and `CloseAndWait` flush the rest. Whether a row exists is always
+  decided by the trie, so a waiting update cannot resurrect a deleted row. Every read-modify-write of a
+  row holds its stripe; `DEL graph_cache` holds all of them.
 - **The graph cache is derived, hidden, and never authoritative.** Its rows (`\x07gc:l/` shortcuts,
   `\x07gc:q/` convergences) are written *hidden*, so they stay out of ordinary scans and summaries,
   and they may be dropped at any moment by the maintainer or by `DEL graph_cache` without changing a
@@ -488,6 +527,7 @@ client ── TCP ──►  server.go (per-conn loop; text or binary frames)   
                  │    └─ jobs.go        one job manager for every async family
                  ├─ commands.go        Insert/Read/Edit/Delete, PairSet/Get/Del/Purge
                  ├─ tables.go          MainKeys / Values / Recycle / PairTable  ──► file_manager.go ──► disk
+                 │                        ├─ pair_view.go (nodes in memory), pair_pack.go (many nodes per file)
                  │                        └─ cache.go (payload LRU),  jump_store.go (suffix collapse)
                  ├─ reducers.go        PAIR_REDUCE counts/probs/continuations + graph degree/triangle/pagerank
                  ├─ graph.go           GRAPH_* nodes/edges/adjacency/query
@@ -614,6 +654,7 @@ overrides, normalizes/clamps, and parses inline `key=value` database overrides f
   keepalive_seconds|tcp_keepalive_seconds,
   graph_cache_global_capacity|graph_cache_total_capacity`; `[database] pair_bytes|pair_index_bytes,
   sharded_key_slots, key_slot_bits, payload_cache_entries, payload_cache_mb, payload_cache_bytes, adaptive_pair_index,
+  packed_pair_nodes,
   graph_cache_enabled, graph_cache_sample, graph_cache_capacity, graph_cache_half_life,
   graph_cache_min_utility, graph_cache_budget, graph_cache_interval, graph_cache_page`;
   `[tuning] max_pair_tables, pair_list_max_bytes, pair_list_max_fill_percent`.
@@ -669,8 +710,9 @@ and the glue handlers for prediction, cluster, and graph commands. Most feature 
   out and prefixes any response that opens with neither `SUCCESS`, `ERROR` nor `PENDING`.
 - **Lifecycle / tables:** `NewDatabase` (creates `pairs/` + `pair_jumps/`, wires cache, file manager,
   scheduler, reducers, prediction store, and closes the main-key handle(s) on every failed initialization
-  path), `Close`, `getValuesTable`, `getRecycleTable`, `getPairTable`, `pairTableCache` (fd-bounded LRU
-  of open `PairTable`s via `resolvePairTableLimit`). Each open also creates a fresh private
+  path), `Close`, `getValuesTable`, `getRecycleTable`, `getPairTable` (a `pagedIndex` lookup),
+  `pairTableCache` (fd-bounded LRU of the `PairTable`s that own an open file, via
+  `resolvePairTableLimit`; it evicts with `tryReleaseFile`, never a blocking release). Each open also creates a fresh private
   `graphQueryCursorKey` for authenticating bounded binding continuations; it is never persisted.
 - **The fd margin is proportional, and that was the bug.** `resolvePairTableLimit` returns
   `max_pair_tables` when configured, else `soft - max(soft/8, 128)` clamped into
@@ -692,7 +734,9 @@ and the glue handlers for prediction, cluster, and graph commands. Most feature 
   `setEntryTerminal/setEntryChild/setEntryJump` — the bit-level accessors over an 11-byte entry.
 - **Trie mutation:** `insertPairAt`, `insertThroughJump`, `splitJumpWithCommonPrefix`,
   `splitJumpIntoChild`, `insertSuffixWithContinuation`, `deletePairAt`, `deleteWithinJump`,
-  `promoteChildToJump`, `collectSingleBranchPath` — the jump-node collapse/split logic. All key walks
+  `promoteChildToJump`, `collectSingleBranchPath`, `discardPairNodes` — the jump-node collapse/split
+  logic. A replaced node or jump is erased only after the entry that stopped pointing to it; a split
+  leaves the old jump record in place, since its id is never reused. All key walks
   pick their branch through `selectPairBranch`, and delete reports emptiness per **node**
   (`PairTable.IsEmpty`), never per entry. High regression density; see
   [Prefix overlaps](#pitfall-jump-nodes).
@@ -700,11 +744,11 @@ and the glue handlers for prediction, cluster, and graph commands. Most feature 
   `reduceWithPayload`, `collectPairEntries`/`walkPairTable` (scan),
   `parallelSummarizePairEntries`/`walkPairSummary` (summary), prefix resolution
   (`resolveScanPrefix`/`resolveSummaryPrefix`, `selectPairBranch`, `readBranchEntry` — both take a
-  lazy `pairWalkLabel`, never a pre-formatted string,
-  `branchMatchesPartial`), cursor helpers (`comparePrefixToCursor`, `nextCursorForPrefix`),
+  lazy `pairWalkLabel`, never a pre-formatted string), ordered enumeration (`eachBranch`,
+  `resolveBranch`), cursor helpers (`comparePrefixToCursor`, `nextCursorForPrefix`),
   accumulators, and the async reduce handlers.
 - **The two walks are deliberately different.** A **scan** is ordered and sequential
-  (`orderedBranches` → smallest branch first) so it can stop as soon as the page is settled; a
+  (`eachBranch` → smallest branch first) so it can stop as soon as the page is settled; a
   **summary** has to visit everything anyway, so it stays parallel, sizing its task queue on the
   branch fan-out and draining inline (`select` + `default`) when the queue is full — a blocking send
   there deadlocked `PAIR_SUMMARY` forever.
@@ -747,27 +791,50 @@ The four on-disk table abstractions. Each maps a logical structure onto files (v
   — 64 rows per stripe for the main file, 8 for a sharded lane; `mainKeyHash` is the allocation-free
   FNV-1a both the stripes and the slots use), `ValuesTable` (fixed-width blobs,
   async write loop), `RecycleTable` (LIFO tombstone stack per value size), `PairTable` (a single trie
-  node in the adaptive LIST/DENSE container), plus the `pairTableTracker` interface the fd-cache
-  implements.
+  node in the adaptive LIST/DENSE container), `pairNodeEnv` (what all nodes of a database share: pack,
+  view cache, file options), plus the `pairTableTracker` interface the fd-cache implements.
 - **`ValuesTable` allocation:** `NewValuesTable` seeds `nextEntry` from the existing file (rounding a
   crash-truncated tail up so it is never overwritten); `ReserveEntry` advances that high-water mark
   atomically before `WriteAt` queues the payload.
-- **`PairTable` key symbols:** `NewPairTable` (takes `adaptive`/`listMaxBytes`/`listMaxFillPercent`,
-  derives `listEligible`, and preallocates the array for every node that starts dense), `loadHeader`/`writeHeaderLocked`, `ReadEntry`/`WriteEntry`
-  (mode-dispatched; a missing branch reads back as a zero entry, never `io.EOF`),
-  `writeListLocked` (sorted insert / in-place replace / record delete), `densifyLocked` (LIST→DENSE,
-  clearing the old LIST region so unpopulated dense slots read zero), `listSearchLocked` (binary
-  search), `PopulatedBranchIndices` (ordered iterator used by every enumeration path),
-  `readSpanTolerant`, `branchKeyWidth`, `IsEmpty`, `Snapshot`.
-- **Depends on:** [`file_manager.go`](src/file_manager.go). **Tests:**
+- **`PairTable` key symbols:** `NewPairTable` (in a packed database it touches no file: the node loads
+  on first use), `snapshot`/`loadViewLocked`/`publishLocked` (the current view), `sharedEntry` and
+  `ReadEntry` (shared vs. copied; a missing branch is a zero entry, never `io.EOF`), `WriteEntry` →
+  `writeListLocked` / `writeDenseLocked` / `densifyLocked`, `persistListLocked` (pack slot or own
+  file), `listCapacityLocked`, `densePage` (256-entry pages, loaded one at a time), `eachEntry` /
+  `eachViewEntry` / `PopulatedBranchIndices` (ordered iteration), `branchKeyWidth`, `IsEmpty`,
+  `settle`, `remove`, `ReleaseFile`/`tryReleaseFile`.
+- **Depends on:** [`file_manager.go`](src/file_manager.go), [`pair_pack.go`](src/pair_pack.go),
+  [`pair_view.go`](src/pair_view.go). **Tests:** [`pair_pack_test.go`](src/pair_pack_test.go),
   [`pair_adaptive_test.go`](src/pair_adaptive_test.go); also exercised indirectly by
   [`benchmark_test.go`](src/benchmark_test.go).
-- **Common mistakes:** `PairTable` handles are reference-counted/idle-closed; call `ReleaseFile` paths
-  through the cache rather than closing files directly. In-memory `mode`/`count` survive fd eviction
-  (only the `*ManagedFile` is released), so the header is read once at open — never re-read it under
-  a read lock. Do not bulk-read a dense span with one `ReadAt` (see the sparse-file contract above).
-  A LIST point read borrows its body buffer from `listBodyPool`; the body must not escape
-  `ReadEntry`, which is what makes the pool safe.
+- **Common mistakes:** the view survives fd eviction (only the `*ManagedFile` is released), so a node
+  can be read with its file closed; do not reopen it to read. After a failed write the view is dropped
+  and the node reloads from disk — keep that, the file may be half way. A removed node answers readers
+  that still hold it as empty and refuses writes. Do not bulk-read a dense span with one `ReadAt` (see
+  the sparse-file contract above).
+
+#### [`src/pair_pack.go`](src/pair_pack.go)
+
+The shared container: many trie nodes per file, addressed by arithmetic from the node id.
+
+- **Key symbols:** `pairPackStore` (`load`, `store`, `markDense`, `remove`, `takeReusableID`,
+  `saveFree`), `pairPackSlotHeader` (16 bytes: magic, class, key width, count, owner, slot),
+  `segment`, `allocateSlot`/`releaseSlot`, `settleSlot`, `redirect`.
+- **Files:** `pack0_*.bin` (256 B primary slots, one per node id), `pack1_*.bin` (1 KiB),
+  `pack2_*.bin` (4 KiB), 16 MiB each; `pack.dat` (`"CHPA"`, growth-slot high-water marks, reserved in
+  blocks like jump ids); `pack.free` (`"CHPR"`, free ids and slots, present only after a clean close).
+- **Common mistakes:** a slot size that does not divide the sector breaks the "whole or not at all"
+  guarantee. Never persist the free list while running, and never reuse an id freed by this process.
+
+#### [`src/pair_view.go`](src/pair_view.go)
+
+Trie nodes in memory, read without locks.
+
+- **Key symbols:** `pairNodeView` (immutable LIST body, or DENSE pages behind atomic pointers),
+  `pagedIndex[T]` (sequential id → pointer; also used for the tables, the jump cache and the edge
+  memo), `pairViewCache` (`charge`, `sweep`: byte budget with second-chance eviction),
+  `pairNodeCacheBytesFromEnv`.
+- **Common mistakes:** `sweep` runs with one node's `mu` held, so it may only `TryLock` the others.
 
 #### [`src/helpers.go`](src/helpers.go)
 
@@ -813,16 +880,18 @@ Translates key bytes into trie branch indices for the configured stride.
 Pins and persists a database's pair-trie container format in `pairs/format.dat`, and guards against
 opening a legacy (headerless) directory.
 
-- **Key symbols:** `pairFormat` (stride / adaptive / listMaxBytes / listMaxFillPct),
+- **Key symbols:** `pairFormat` (stride / adaptive / packed / listMaxBytes / listMaxFillPct),
   `resolvePairFormat` (marker wins
   if present, else derive from config and write it), `loadPairFormat`, `writePairFormat`,
   `pairDirHasTableFiles`.
-- **Behavior:** a `pairs/` directory holding `*.table` files but **no** marker is refused with
+- **Behavior:** the magic says which container is in use (`"CHPK"` shared pack, `"CHPF"` one file per
+  node) and an unknown version is refused with `unsupported_pair_format_version`. A `pairs/` directory
+  holding `*.table` or `pack*` files but **no** marker is refused with
   `incompatible_pair_format_rebuild_required` rather than silently misread — the operator rebuilds
   with `RESET_DB`. A fresh directory gets a marker written from config.
 - **Common mistakes:** the marker is authoritative on reopen, so changing `pair_index_bytes` or
   `adaptive_pair_index` in `config.ini` does **not** affect an existing database (by design — the old
-  behavior silently reinterpreted on-disk data). `RESET_DB <name> [pair_bytes=…] [adaptive_pair_index=…]`
+  behavior silently reinterpreted on-disk data). `RESET_DB <name> [pair_bytes=…] [adaptive_pair_index=…] [packed_pair_nodes=…]`
   is the way to adopt new settings.
 
 #### [`src/key_format.go`](src/key_format.go)
@@ -855,13 +924,14 @@ Persists jump nodes (collapsed unique suffixes) in `pair_jumps/jumps.bin` + `ind
 Both files are opened **once** and held for the life of the database (`ensureJumpStoreLocked` is a
 one-shot initialiser, `closeJumpStore` releases them from `Database.shutdown`), the append offset of
 `jumps.bin` is tracked in memory rather than re-derived with a `Seek`, and resolved nodes are held in
-a `jumpCache` LRU (`defaultJumpCacheEntries`, 32 independently locked shards). Every fill and
+a direct-mapped `jumpCache` (`defaultJumpCacheEntries` = 2^18 slots, atomic pointers, allocated in
+pages as ids appear). Every fill and
 mutation runs under `jumpMu` after the file write, which is what makes the cache coherent —
-`writeJumpLocked` refreshes it and `deleteJump` drops the entry — so `loadJump` answers a hit
-*without* `jumpMu` (a shard read lock and a clone), and only a miss serializes on it. That hit path
-was 58% of the lock contention of parallel `PAIR_GET`s.
+`writeJumpLocked` refreshes it and `deleteJump` drops the entry — so a hit takes no lock at all, and
+only a miss serializes on `jumpMu`. `sharedJump` returns the cached node itself, read-only; `loadJump`
+returns a clone for code that will change it.
 
-- **Key symbols:** `JumpNode`, `jumpCache`, `createJump`, `loadJump`/`loadJumpFromIndexLocked`,
+- **Key symbols:** `JumpNode`, `jumpCache`, `createJump`, `sharedJump`, `loadJump`/`loadJumpFromIndexLocked`,
   `writeJump`, `deleteJump`, `ensureJumpStoreLocked`, `closeJumpStore`,
   `loadJumpFromLegacyFileLocked` (migration), `jumpLegacyFilesPresent`, `idToIndex`/`decodeJumpAt`.
 - **`pair_jumps/next_id.dat` holds the reservation high-water, not "the next free id".**
@@ -884,7 +954,7 @@ memory-pressure eviction, an fd cap, and a checkpoint controller.
 
 - **Key symbols:** `FileManager` (flush worker pool sized by `CHEETAH_FLUSH_WORKERS`/CPU, policy loop,
   fd limiter, `ForceCheckpoint`), `ManagedFile` (`ReadAt`/`WriteAt` over a `sectorEntry` cache,
-  `markDirty`, `queueFlush`, idle handle close/reopen), `acquireHandle`/`syncHandle` (the only ways
+  `storeInSector`, `readThrough`, `flushRange`, `queueFlush`, idle handle close/reopen), `acquireHandle`/`syncHandle` (the only ways
   to touch `ManagedFile.file`), `cachePolicyConfig` + `loadCachePolicyFromEnv` (the `CHEETAH_CACHE_*`
   knobs).
 - **Creation and the lease:** `ensureFileExists` creates with one exclusive open and keeps the
@@ -913,6 +983,12 @@ memory-pressure eviction, an fd cap, and a checkpoint controller.
   `sectorEntry.readInto`/`writeFrom`/`clone` rather than touching `entry.data` directly, and do not
   nil out `data` on eviction: dropping the entry from the map is enough, and a reader may still hold
   the pointer.
+- **Dirty contract:** `storeInSector` copies the bytes *and* marks the sector dirty in one step under
+  `cacheMu`; apart, an eviction in between recreated the sector full of zeros. A flush declares a sector
+  clean only if its `version` is still the one it copied, holds the entry's `flushMu` across the
+  `pwrite` so an older copy cannot land last, and drops the queue reservation *before* copying so a
+  write that arrives meanwhile books its own flush. Eviction never picks a dirty sector nor the one
+  just loaded for the caller.
 - **Common mistakes:** this is the only correct path to the backing files; bypassing it drops dirty
   data and defeats the fd cap that prevents "too many open files".
 
@@ -1094,6 +1170,9 @@ plus a property index.
   `handleGraphNeighborTypes`, `handleGraphQuery`; query plan `graphQueryPlan`,
   `executeGraphQueryMultiHop` (bounded HOPS + BRANCH_LIMIT + COST_LIMIT + BUDGET),
   and property-index maintenance. The single-hop relational engine lives in `graph_query*.go`.
+  Re-writing an edge touches only what changed: `graphEnsurePairPayload` writes an adjacency or index
+  row when it is missing or different, `graphDropStalePropertyIndexes` erases only the values the new
+  record no longer has, and `graphEdgeMemo` keeps recently decoded edges.
 - **Tests:** [`graph_test.go`](src/graph_test.go) — lifecycle, batched node reads, parser rules, batch upsert, multi-hop
   bounds/cost, reverse single hop, filtered cursor pagination on both strides, property secondary index.
 - **Common mistakes:** the left node of a `MATCH` must be ID-anchored; wildcard-left queries are
@@ -1182,9 +1261,11 @@ next query.
 - **Key symbols:** the reserved term-index namespace `graphTermIndexPrefix` (`\x05gt:`) with
   `graphTermPairKey`/`graphTermScanPrefix`/`graphNodeIndexTokens`/`graphSyncNodeTerms`/
   `graphDropNodeTerms`/`graphEnsureTermEntry`/`graphTermCandidates`/`graphRebuildTermIndex`; lexical
-  helpers `graphRecallTokens`/`graphRecallTokenSet`/`graphRecallJaccard`; weighted/fuzzy metadata lives
+  helpers `graphRecallTokens`/`graphRecallTokenSet`; weighted/fuzzy metadata lives
   in [`graph_term_index.go`](src/graph_term_index.go); scoring
-  `graphRecallAffinity` (weight × confidence), `graphRecallNoisyOr`, `graphRecallNovelty`; option
+  `graphRecallAffinity` (weight × confidence), `graphRecallNoisyOr`, `graphRecallNovelty`,
+  `graphRecallFanFactor` (hub damping), `graphSimilarContext` (rarity- and relation-aware overlap);
+  option
   parsing `graphParseRecallOptions`/`graphParseRecallExpansion`/`graphRecallResolveSynonymTypes`/
   `(*graphRecallOptions).applyTypeFilter`; seed resolution `graphResolveRecallSeeds`/
   `graphResolveRecallTerm`/`graphSynonymsOf`; traversal `graphRecallLinks`, `graphRecallSpread`,
@@ -1207,7 +1288,10 @@ next query.
 - **Common mistakes:** activation is combined across seeds with **noisy-OR**, so a node can pass
   `precision` even when no single seed reaches it — the frontier is therefore pruned at
   `precision / seeds` (floored at `graphRecallMinActivation`), never at `precision`; tightening that
-  cut silently drops convergences. `distance` is **conceptual depth** (synonym hops cost a hop but no
+  cut silently drops convergences. Judge a ranking change with
+  [`graph_quality_bench_test.go`](src/graph_quality_bench_test.go), not by eye: several plausible ideas
+  (dropping the unmatched-word penalty, reading four times more of a hub, rarity alone for similarity)
+  measured worse or not worth their cost. `distance` is **conceptual depth** (synonym hops cost a hop but no
   depth), which is not the `hops` reported per source. Traversal never hydrates node records — labels
   are read only for the items that survive the limit. When equal activations compete for the one
   displayed `via`, choose the lexical seed; map iteration must not make identical recalls differ.
@@ -1284,7 +1368,9 @@ trie as everything else, in fixed-byte records under `\x07gc:`, and survives a r
   codec also stores epoch-checked yes/no memos for repeated expensive GRAPH_QUERY relationship
   filters under `sql-exists-v1-…` signatures; its lifecycle and ceilings are shared.
 - **Key symbols:** `graphCacheEntry` (+`encode`/`decodeGraphCacheEntry`, `utility`,
-  `usageProbability`), `graphCacheStore` (`observeLink`, `observeCommon`, `observeCommonAtEpoch`, `observeRun`,
+  `usageProbability`), `graphCacheStripe` (row lock + waiting counter
+  updates: `readLocked`, `writeLocked`, `updateLocked`, `flushPending`, `lockAll`),
+  `graphRecallRun.discovered`, `graphCacheOrigins`, `graphCacheStore` (`observeLink`, `observeCommon`, `observeCommonAtEpoch`, `observeRun`,
   `lookupCommon`, `linksOf`, `sweep`, `maintain`, `countEntries`, `adjustEntries`,
   `reserveEntrySlot`, `cancelEntrySlot`, `commitEntrySlot`, `invalidateEntrySweep`, `CloseAndWait`),
   `admissionProbability`, `graphCacheClass`/`retune`/`decayMultiplier`, `graphCacheSignature`, `graphCacheClassOf`,
@@ -1673,6 +1759,21 @@ a space, one starting with `x`, and raw control bytes survive the `x<hex>` diale
 not-submittable/unknown-action refusals), `TestMicroJobCountersSeededAtSubmit` (a poll before the
 first progress callback must read `merged=0`, not an empty field).
 
+#### [`src/pair_pack_test.go`](src/pair_pack_test.go)
+
+The shared node container on both strides: a randomized model check across deletions and reopens with
+a view cache too small to keep anything, growth through every slot class, a redirect to another node's
+slot, id reuse only after a clean close, a copy of the directory taken without a close, format pinning
+in both directions, refusal of an unknown marker version, lock-free readers during churn (`-race`), and
+the view byte budget.
+
+#### [`src/graph_quality_bench_test.go`](src/graph_quality_bench_test.go)
+
+Speed *and* relevance of the graph, gated by `CHEETAHDB_GRAPH_BENCH=1`: loads the WebNLG training
+triples, then scores context completion, free-text seeds, learned shortcuts and `GRAPH_SIMILAR` against
+held-out entries (recall@k, nDCG, MRR), plus a synthetic power-law graph with hubs for load rate and
+latency. Run it before and after any change to recall scoring.
+
 #### [`src/pair_scan_test.go`](src/pair_scan_test.go)
 
 Scan/summary contracts that are independent of the container format:
@@ -1693,6 +1794,9 @@ a real payload because `PAIR_SUMMARY` reads value sizes, and `overlappingWords`.
 and `forceCloseHandle` in parallel on one `ManagedFile`, in a cache-disabled (`direct`) and a
 cache-enabled (`cached`) variant. Run it with `-race`: `direct` fails without the `handleMu`
 protection of `ManagedFile.file`, `cached` without the per-`sectorEntry` `dataMu`.
+`TestManagedFileKeepsNeighboursUnderSectorPressure` and `TestManagedFileCacheSwitchKeepsWrites` pin
+the dirty contract: small writes over far more sectors than the cache holds, and writes racing a cache
+switch, must all reach disk without damaging their neighbours.
 
 #### [`src/lifecycle_test.go`](src/lifecycle_test.go)
 
@@ -1928,7 +2032,9 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `main_keys_<slot>.table`/`main_keys_<slot>.recycle.table` pairs (free lists of deleted key rows),
   `values_<size>_<id>.table`,
   `values_<size>.recycle.table` (free list of value slots; both carry the `"CHRL"` header),
-  `pairs/<hexid>.table` + `pairs/next_id.dat` + `pairs/format.dat`,
+  `pairs/pack{0,1,2}_<hexseg>.bin` + `pairs/pack.dat` + `pairs/pack.free` (shared trie nodes; the last
+  only after a clean close), `pairs/<hexid>.table` (dense nodes, or every node when not packed) +
+  `pairs/next_id.dat` + `pairs/format.dat`,
   `pair_jumps/{jumps.bin,index.bin,next_id.dat}`, `prediction_<name>.table`,
   `records/<table>.schema` (the `"CHRS"` record-table schemas; rows and hidden `\x08ri:` indexes live
   in the trie),
@@ -1985,22 +2091,26 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   which is why the reply reports `applied` and `failed` instead of one status. Callers must treat
   `failed > 0` as an error; a partial batch is an index with holes in it.
 - **A page is a page: complete, ordered, and resumable.** `PAIR_SCAN` keeps the smallest `limit+1`
-  keys above the cursor in a bounded heap and prunes any branch whose path already exceeds the
-  largest kept — a subtree can only contain keys ≥ its path, so the cut is sound whatever the visit
-  order. The walk therefore never stops on "enough results collected", which is what used to leave
+  keys above the cursor and prunes any branch whose path already exceeds the largest kept — a subtree
+  can only contain keys ≥ its path, so the cut is sound whatever the visit order. The walk is ordered,
+  so results are normally appended; a bounded heap takes over if a smaller key ever arrives late. The walk therefore never stops on "enough results collected", which is what used to leave
   holes: pages are exactly `limit` long until the last one, strictly increasing, and the next cursor
   is set whenever (and only whenever) more keys exist. Anything that collects scan results must go
   through `pairScanAccumulator.add`/`shouldPrune` rather than counting on its own.
 - **Prefixes are byte-granular, node chunks are not.** A prefix does not have to land on a node
   boundary: at stride 2 an odd-length prefix ends *inside* a branch, and a jump split can leave a
   1-byte branch mid-key. `resolveScanPrefix`/`resolveSummaryPrefix` therefore return the unconsumed
-  bytes as a **partial**, which [`branchMatchesPartial`](src/database.go) applies as a filter on the seed
-  node's branches (1-byte branches must equal it, 2-byte branches must start with it), while
+  bytes as a **partial**, which [`eachBranch`](src/database.go) turns into branch ranges of the seed
+  node (1-byte branches must equal it, 2-byte branches must start with it), while
   [`selectPairBranch`](src/database.go) handles the unaligned-node case for every walk. Any new prefix
   walk must reuse those helpers instead of assuming `len(prefix) % stride == 0`.
 
 ### Adaptive pair-node indexing — Shipped
 
+- **Shared files:** since `packed_pair_nodes` most nodes are LIST bodies inside `pack*.bin` slots, on
+  both strides; what follows about stride 1 describes databases with one file per node. Measured on
+  80,000 synthetic edges at stride 2: 182,943 → 86 files, 775 → 110 MiB, 498 → 7,527 edges/s; WebNLG
+  at stride 1: 30,193 → 677 files, 725 → 2,590 edges/s.
 - **Behavior:** each trie node picks its own physical container. Sparse nodes are a sorted,
   binary-searched LIST of `[branchKey|entry]` records; a node densifies into the direct-mapped array
   once it passes `pair_list_max_bytes` (4096), and never reverts.
@@ -2013,7 +2123,7 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   allocation), full-trie enumeration **1.6–1.9 s → 5 ms** (−99.7%). Insert and lookup are within
   run-to-run noise — the win is storage and enumeration, not point-operation speed. Both modes
   visited an identical 21,124 entries.
-- **Where it does not apply:** **stride 1**. An earlier revision did list narrow nodes and measured
+- **Where it does not apply (one file per node):** **stride 1**. An earlier revision did list narrow nodes and measured
   no size win (24.7 MiB either way) plus *slower* enumeration (110ms → 145ms over 6,331 nodes).
   Narrow nodes are now excluded by the `denseBytes > pair_list_max_bytes` rule, so stride 1 keeps the
   original dense behaviour exactly — re-measured at 156ms vs 149ms, i.e. parity within noise.
@@ -2023,7 +2133,7 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   (`NewDatabase` resolves the format, `getPairTable` passes it) → [`tables.go`](src/tables.go)
   (`PairTable` container + `PopulatedBranchIndices`). Enumeration callers
   (`walkPairTable`, `walkPairSummary`, `collectSingleBranchPath`) iterate populated branches only
-  (the scan walk in key order, via `orderedBranches`).
+  (the scan walk in key order, via `eachBranch`).
 - **Tests:** [`pair_adaptive_test.go`](src/pair_adaptive_test.go), benchmark
   [`pair_adaptive_bench_test.go`](src/pair_adaptive_bench_test.go) (`CHEETAHDB_ADAPTIVE_BENCH=1`).
 - **Constraints:** existing pre-format databases must be rebuilt (`RESET_DB`); there is no in-place
@@ -2068,9 +2178,13 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `references=1 [reference_limit=…]` returns them plus episodic payloads cited by `edge.props.src`.
   The caller's `decay` is a base: a quantized query-shape cache factor and an optional learned
   relation factor adapt ordinary edges, while missing evidence and synonym edges stay neutral/fixed.
+  A pass-through node with more than 8 links forwards `sqrt(8/links)` of its activation. Lexical seed
+  scores measure how much of the *node* the text covers, charging words the node lacks at a tenth, so a
+  whole sentence resolves to the entities it names.
   Responses expose `decay`, `cache_decay`, `decay_relations`, and `decay_profile`.
   `GRAPH_SIMILAR id=<node>` answers "what else is like this" from shared neighbours (distributional)
-  and shared id words (lexical). `GRAPH_TERM_INDEX action=stats|rebuild|drop` maintains the index.
+  and shared id words (lexical); a shared neighbour weighs `1/ln(e+degree)`, half that when the
+  relation differs. `GRAPH_TERM_INDEX action=stats|rebuild|drop` maintains the index.
 - **Owners:** [`graph_recall.go`](src/graph_recall.go), [`graph_decay.go`](src/graph_decay.go),
   [`graph_term_index.go`](src/graph_term_index.go); node-write hooks in
   [`graph.go`](src/graph.go) (`handleGraphNodeSet`, `graphEnsureNode`) and in
@@ -2256,9 +2370,25 @@ value; encoding those code units as UTF-8 a second time turns `é` into `Ã©` a
   [`prediction_manager.go`](src/prediction_manager.go), [`database.go`](src/database.go),
   [`graph.go`](src/graph.go)/[`graph_recall.go`](src/graph_recall.go) (initial capacities).
   The contracts each change must keep are under [Critical contracts](#critical-implementation-contracts).
-- **Gaps:** `GRAPH_RECALL` now spends its time decoding JSON edge records hydrated one by one;
-  `INSERT`/`EDIT` are bound by a synchronous main-key `pwrite` by design. See
-  [`NEXT_STEPS.md`](NEXT_STEPS.md).
+- **Second round** (shared node files, in-memory node views, decoded-edge memo, batched cache
+  counters), same benchmark at 10,000 iterations, mean of two interleaved runs per build:
+
+  | Command | Before | After |
+  | --- | --- | --- |
+  | `PAIR_GET` | 1.14 µs | 0.41 µs |
+  | `PAIR_SET` (existing / fresh key) | 5.5 / 40 µs | 4.6 / 10 µs |
+  | `PAIR_SCAN` | 12.9 µs | 5.0 µs |
+  | `PAIR_SUMMARY` | 21.9 µs | 15.7 µs |
+  | `GRAPH_NEIGHBORS` | 22.0 µs | 9.4 µs |
+  | `GRAPH_DEGREE` | 4.5 µs | 1.5 µs |
+  | `GRAPH_EDGE_SET` | 34 µs | 14 µs |
+  | `GRAPH_QUERY` | 22.3 µs | 12.0 µs |
+  | `GRAPH_RECALL` | 801 µs | 312 µs |
+  | `RECORD_GET` / `RECORD_SET` | 3.2 / 4.0 µs | 2.6 / 2.6 µs |
+
+  `READ`, `INSERT`, `EDIT` and `PREDICT_QUERY` are unchanged within run-to-run noise.
+- **Gaps:** a free-text recall spends most of its time resolving seeds; `INSERT`/`EDIT` are bound by a
+  synchronous main-key `pwrite` by design. See [`NEXT_STEPS.md`](NEXT_STEPS.md).
 
 ### Cluster fork scheduling — Shipped topology / partial migration
 
@@ -2466,6 +2596,13 @@ Adaptive pair-index comparison (storage + throughput, adaptive vs always-dense, 
 CHEETAHDB_ADAPTIVE_BENCH=1 go test -run TestAdaptivePairIndexBenchmark -count=1 -v -timeout 1800s ./src
 ```
 
+Graph speed and recall quality on WebNLG plus a synthetic graph (about 30 s; needs
+`studies/datasets/web_nlg`):
+
+```bash
+CHEETAHDB_GRAPH_BENCH=1 go test -run TestGraphQualityBenchmark -count=1 -v ./src
+```
+
 Cross-compile (Windows builds cleanly):
 
 ```bash
@@ -2507,8 +2644,11 @@ Environment variables read by the server (all verified in-tree):
   `CHEETAH_HEADLESS`, `CHEETAH_LOG_LEVEL`.
 - **Adaptive pair index:** `CHEETAH_ADAPTIVE_PAIR_INDEX` (default on; accepts `1/0`, `true/false`,
   `yes/no`, `on/off`), `CHEETAH_PAIR_LIST_MAX_BYTES` (default 4096),
-  `CHEETAH_PAIR_LIST_MAX_FILL_PERCENT` (default 0 = off). All only apply when a database is
-  **created** — thereafter `pairs/format.dat` wins ([`pair_format.go`](src/pair_format.go)).
+  `CHEETAH_PAIR_LIST_MAX_FILL_PERCENT` (default 0 = off), `CHEETAH_PACKED_PAIR_NODES` (default on,
+  same boolean dialect). All only apply when a database is **created** — thereafter
+  `pairs/format.dat` wins ([`pair_format.go`](src/pair_format.go)).
+- **Trie nodes in memory** ([`pair_view.go`](src/pair_view.go)): `CHEETAH_PAIR_NODE_CACHE_MB`
+  (default 64, per open database; a value that is not a positive integer means the default).
 - **Main-key slots:** `CHEETAH_SHARDED_KEY_SLOTS` (default off, same boolean dialect) and
   `CHEETAH_KEY_SLOT_BITS` (1..16, default 12). Both are creation-time settings pinned by
   `main_keys.format.dat` ([`key_format.go`](src/key_format.go)).
@@ -2533,7 +2673,9 @@ Environment variables read by the server (all verified in-tree):
 - **Cluster:** `CHEETAH_NODE_ID`, `CHEETAH_TRACK_STANDALONE_FORKS`.
 - **Benchmark (test only):** `CHEETAHDB_BENCH`, `CHEETAHDB_BENCH_DURATION`,
   `CHEETAHDB_BENCH_WORKERS`, `CHEETAHDB_BENCH_VALUE_SIZE`,
-  `CHEETAHDB_BENCH_SHARDED_KEYS`.
+  `CHEETAHDB_BENCH_SHARDED_KEYS`; `CHEETAHDB_GRAPH_BENCH=1` for the graph quality benchmark, with
+  `CHEETAHDB_GRAPH_BENCH_STRIDE` (1 or 2) and `CHEETAHDB_GRAPH_BENCH_SYNTH` (synthetic graph size, 0
+  skips it).
 - **Demo end-to-end (test only):** `CHEETAH_WEBNLG_E2E=1` gates
   [`TestWebNLGEndToEnd`](demo/graph-web_nlg/main_test.go), which builds + boots the server and drives
   the demo over TCP. `CHEETAH_WEBNLG_REAL=1` adds a real dataset slice;
@@ -2559,6 +2701,10 @@ seen in old docs are **client-side**; the server does not read them.
 | Equal-size payload inserts reserve distinct slots across reopen | [`TestEqualSizeInsertsReserveDistinctValueSlots`](src/key_recycle_test.go) |
 | A queued value write overlays an EOF and is readable immediately | [`TestValuesTablePendingWriteIsImmediatelyReadable`](src/key_recycle_test.go) |
 | Sharded keys: concurrent uniqueness/read/pair/reopen, exclusive adaptive leases, lane-local recycling, pinned-format guards | [`key_slots_test.go`](src/key_slots_test.go) |
+| Shared node container ≡ ordered map across deletes, evictions and reopens (both strides) | [`TestPackedNodesMatchModelAcrossReopen`](src/pair_pack_test.go) |
+| Slot growth, owner check, id reuse after clean close only, copy without close, format pinning and version refusal | [`TestPackedNodeGrowsThroughSlotClasses`, `TestPackedNodeRejectsForeignSlot`, `TestPackedNodeIDsAreReusedOnlyAfterCleanClose`, `TestPackedDatabaseOpensAfterCrash`, `TestPackedFormatIsPinnedAtCreation`, `TestPairFormatRefusesUnknownVersion`](src/pair_pack_test.go) |
+| Lock-free node reads and scans never lose a stable key during churn; view cache byte budget | [`TestPackedReadsStayConsistentDuringChurn`, `TestPairNodeViewsStayWithinBudget`](src/pair_pack_test.go) (`-race`) |
+| A cached write is never lost to eviction, flush order or a cache switch | [`TestManagedFileKeepsNeighboursUnderSectorPressure`, `TestManagedFileCacheSwitchKeepsWrites`](src/file_manager_test.go) |
 | Adaptive container ≡ always-dense (set/get/scan/delete, both strides) | [`TestAdaptiveMatchesFixed`](src/pair_adaptive_test.go) |
 | LIST→DENSE densify + ordered `PopulatedBranchIndices` over a sparse body | [`TestPairTableListToDense`](src/pair_adaptive_test.go) |
 | LIST insert/replace/delete ordering + count | [`TestPairTableListDelete`](src/pair_adaptive_test.go), [`TestAdaptivePairListLifecycle`](src/pair_adaptive_test.go) |
@@ -2593,12 +2739,18 @@ seen in old docs are **client-side**; the server does not read them.
 | Batch edge upsert carries confidence (number or word) and group tags | [`TestGraphEdgeBatchCarriesUncertainty`](src/graph_uncertainty_test.go) |
 | Multi-seed convergence outranks single-seed neighbours; `min_sources=2` keeps only bridges | [`TestGraphRecallConvergenceAcrossSeeds`](src/graph_recall_test.go) |
 | Novelty prefers a distant multi-seed node over a near single-seed one | [`TestGraphRecallNoveltyPrefersDistantConvergence`](src/graph_recall_test.go) |
+| Hubs are damped only when passed through; a budget keeps the strongest paths; a sentence resolves to the entity it names | [`TestGraphRecallDampsActivationThroughHubs`, `TestGraphRecallSpendsItsBudgetOnTheStrongestPaths`, `TestGraphRecallResolvesEntitiesInsideAPhrase`](src/graph_recall_test.go) |
+| Similarity weighs relation and rarity | [`TestGraphSimilarWeighsRelationAndRarity`](src/graph_recall_test.go) |
+| An edge update rewrites only changed property indexes and reads back current | [`TestGraphEdgeUpdateKeepsIndexesAndReadsCurrent`](src/graph_recall_test.go) |
+| Recall relevance on held-out data, load rate and latency | [`TestGraphQualityBenchmark`](src/graph_quality_bench_test.go) (`CHEETAHDB_GRAPH_BENCH=1`) |
 | Free-text seeds resolve lexically + through alias edges; `expand=exact` disables both | [`TestGraphRecallResolvesLexicalTermsAndSynonyms`](src/graph_recall_test.go) |
 | Recall precision gates on declared edge confidence; `via` carries the modality | [`TestGraphRecallHonoursPrecisionAndConfidence`](src/graph_recall_test.go) |
 | Cache record is fixed-width and refuses a truncated read | [`TestGraphCacheEntryCodecRoundTrip`, `TestGraphCacheHeaderIsFixedWidth`](src/graph_cache_test.go) |
 | Admission is sampled but reinforcement never is; distance and strength bias it | [`TestGraphCacheAdmissionIsSampledButReinforcementIsNot`, `TestGraphCacheAdmissionPrefersDistantAssociations`](src/graph_cache_test.go) |
 | A shortcut is directed: `a→b` does not answer for `b` | [`TestGraphCacheLinksAreDirected`](src/graph_cache_test.go) |
 | `hits` and `observations` stay apart, giving a usage probability | [`TestGraphCacheHitsAndObservationsAreCountedApart`](src/graph_cache_test.go) |
+| Stored strength is the path's own; a shortcut never reinforces itself; `serve` respects limit and seed grouping; the strongest shortcuts answer | [`TestGraphCacheStoresPathStrengthNotSeedScore`, `TestGraphCacheShortcutsAreReinforcedOnlyByRealPaths`, `TestGraphCacheServeRespectsLimitAndSeedGrouping`, `TestGraphCacheLinksReturnsTheStrongest`](src/graph_cache_test.go) |
+| Counter updates wait in memory, survive a clean close, stay bounded and never resurrect a deleted row | [`TestGraphCacheCounterUpdatesAreBatched`](src/graph_cache_test.go) |
 | Decay prunes; a completed lap halves survivors' counters | [`TestGraphCachePruneDropsDecayedEntries`, `TestGraphCacheAgingHalvesCounters`](src/graph_cache_test.go) |
 | A graph write makes a stored convergence stale, counted apart from a miss | [`TestGraphCacheCommonGoesStaleOnGraphWrite`](src/graph_cache_test.go) |
 | The comparison signature ignores seed order but not the parameters | [`TestGraphCacheSignatureIsCanonical`](src/graph_cache_test.go) |
@@ -2673,7 +2825,8 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
   `cheetah_data/*`, the binary and WebNLG demo `reports/` are `.gitignore`d.
 - **On-disk compatibility:** the byte formats in [`types.go`](src/types.go) and the `CHPREDTB` prediction
   format are unversioned wire contracts. The pair-node container **is** versioned (`"CHPT"` header +
-  `PairFormatVersion`) and pinned per database by `pairs/format.dat` (`"CHPF"`). The main-key mode is
+  `PairFormatVersion`) and pinned per database by `pairs/format.dat` (`"CHPF"` for one file per node,
+  `"CHPK"` for shared files; there is no in-place migration between the two). The main-key mode is
   pinned separately by `main_keys.format.dat` (`"CHKS"`); an old unsharded database gains that marker
   on open, while requesting sharding over its single file is refused. Record-table schemas
   are versioned too (`"CHRS"` + `RecordFormatVersion`, [`record_schema.go`](src/record_schema.go));
@@ -2704,6 +2857,7 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
 
 ### Shipped
 
+- Shared trie-node files with lock-free in-memory node views (`packed_pair_nodes`, new databases).
 - KV store, pair-trie namespaces with jump-node compression, cursored `PAIR_SCAN`/`PAIR_SUMMARY`/
   `PAIR_PURGE`.
 - Optional contention-adaptive main-key slot files with per-lane recycling and pinned geometry.

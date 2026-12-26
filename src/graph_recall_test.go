@@ -715,3 +715,154 @@ func TestGraphRecallHonoursPrecisionAtOneHop(t *testing.T) {
 		t.Fatalf("the multi-hop activation floor no longer applies: %s", resp)
 	}
 }
+
+// Un nodo collegato a tutto non deve far convergere due semi qualsiasi più di
+// quanto faccia un nodo che li distingue; a un hop invece l'attivazione resta
+// seme × arco, qualunque sia il grado del seme.
+func TestGraphRecallDampsActivationThroughHubs(t *testing.T) {
+	db := newRecallTestDB(t)
+	for i := 0; i < 32; i++ {
+		assertCommandPrefix(t, db, fmt.Sprintf("GRAPH_EDGE_SET from=member:%02d to=hub:all type=in", i), "SUCCESS")
+	}
+	for _, cmd := range []string{
+		"GRAPH_EDGE_SET from=seed:a to=hub:all type=in",
+		"GRAPH_EDGE_SET from=seed:a to=club:chess type=in",
+		"GRAPH_EDGE_SET from=member:31 to=club:chess type=in",
+	} {
+		assertCommandPrefix(t, db, cmd, "SUCCESS")
+	}
+	payload := recallPayload(t, assertCommandPrefix(t, db, "GRAPH_RECALL seeds=seed:a hops=2 precision=0.01 limit=64 cache=off", "SUCCESS"))
+	if payload.Associations[0].Score != payload.Associations[1].Score {
+		t.Fatalf("both direct neighbours keep seed × edge: %+v", payload.Associations[:2])
+	}
+	friend, ok := findAssociation(payload, "member:31")
+	if !ok || friend.Via[0].To != "club:chess" {
+		t.Fatalf("member:31 is best explained by the small club: %+v", friend)
+	}
+	stranger, ok := findAssociation(payload, "member:07")
+	if !ok {
+		t.Fatal("a hub is damped, not cut")
+	}
+	// 33 legami contro gli 8 liberi: sqrt(8/33) ≈ 0.49.
+	if ratio := stranger.Score / friend.Score; ratio < 0.4 || ratio > 0.6 {
+		t.Fatalf("through the hub %.4f, through the club %.4f", stranger.Score, friend.Score)
+	}
+
+	// Dal lato dell'hub come seme non cambia niente.
+	payload = recallPayload(t, assertCommandPrefix(t, db, "GRAPH_RECALL seeds=hub:all hops=1 precision=0.01 limit=64 cache=off", "SUCCESS"))
+	for _, association := range payload.Associations {
+		if association.Score != graphRecallDefaultDecay {
+			t.Fatalf("one hop from a seed is never damped: %+v", association)
+		}
+	}
+}
+
+// Quando il budget finisce, a restare fuori devono essere i cammini deboli e
+// non quelli che vengono dopo in ordine di chiave.
+func TestGraphRecallSpendsItsBudgetOnTheStrongestPaths(t *testing.T) {
+	db := newRecallTestDB(t)
+	for i := 0; i < 6; i++ {
+		assertCommandPrefix(t, db, fmt.Sprintf("GRAPH_EDGE_SET from=seed:a to=mid:%d type=r weight=%.2f", i, 0.4+0.1*float64(i)), "SUCCESS")
+		assertCommandPrefix(t, db, fmt.Sprintf("GRAPH_EDGE_SET from=mid:%d to=leaf:%d type=r", i, i), "SUCCESS")
+	}
+	resp := assertCommandPrefix(t, db, "GRAPH_RECALL seeds=seed:a hops=2 precision=0.01 budget=9 cache=off", "SUCCESS")
+	payload := recallPayload(t, resp)
+	if responseField(resp, "truncated") != "1" {
+		t.Fatalf("the budget was meant to run out: %s", resp)
+	}
+	if _, ok := findAssociation(payload, "leaf:5"); !ok {
+		t.Fatalf("the strongest path was dropped: %+v", payload.Associations)
+	}
+	if _, ok := findAssociation(payload, "leaf:0"); ok {
+		t.Fatal("the weakest path was followed before stronger ones")
+	}
+}
+
+// Una frase nomina più cose: il nodo che ne copre una per intero viene prima di
+// quello che ne sfiora una sola parola, e non paga tutte le altre.
+func TestGraphRecallResolvesEntitiesInsideAPhrase(t *testing.T) {
+	db := newRecallTestDB(t)
+	for _, cmd := range []string{
+		"GRAPH_NODE_SET id=Aarhus_Airport",
+		"GRAPH_NODE_SET id=Airport_Road_Station_North",
+		"GRAPH_NODE_SET id=runway:length",
+	} {
+		assertCommandPrefix(t, db, cmd, "SUCCESS")
+	}
+	seeds := base64.StdEncoding.EncodeToString([]byte("the runway of Aarhus Airport is almost three thousand metres long"))
+	payload := recallPayload(t, assertCommandPrefix(t, db, "GRAPH_RECALL seeds=base64:"+seeds+" expand=lexical hops=1 include_seeds=1 cache=off", "SUCCESS"))
+	if len(payload.Seeds) != 1 || len(payload.Seeds[0].Matches) == 0 {
+		t.Fatalf("a phrase must resolve to what it names: %+v", payload.Seeds)
+	}
+	best := payload.Seeds[0].Matches[0]
+	if best.ID != "Aarhus_Airport" || best.Score < 0.5 {
+		t.Fatalf("best match = %+v", payload.Seeds[0].Matches)
+	}
+}
+
+// Stesso vicino non vuol dire stesso contesto: conta con quale relazione ci si
+// arriva, e un vicino raro distingue più di quello che hanno tutti.
+func TestGraphSimilarWeighsRelationAndRarity(t *testing.T) {
+	db := newRecallTestDB(t)
+	for _, cmd := range []string{
+		"GRAPH_EDGE_SET from=ada to=italy type=born_in",
+		"GRAPH_EDGE_SET from=bruno to=italy type=born_in",
+		"GRAPH_EDGE_SET from=airport to=italy type=located_in",
+		"GRAPH_EDGE_SET from=ada to=glassblowing type=practises",
+		"GRAPH_EDGE_SET from=carla to=glassblowing type=practises",
+	} {
+		assertCommandPrefix(t, db, cmd, "SUCCESS")
+	}
+	for i := 0; i < 20; i++ {
+		assertCommandPrefix(t, db, fmt.Sprintf("GRAPH_EDGE_SET from=p%02d to=italy type=born_in", i), "SUCCESS")
+	}
+	var matches []graphSimilarMatch
+	decodePayloadField(t, assertCommandPrefix(t, db, "GRAPH_SIMILAR id=ada by=context limit=40 precision=0.01", "SUCCESS"), &matches)
+	score := make(map[string]float64)
+	for _, match := range matches {
+		score[match.ID] = match.Context
+	}
+	if !(score["carla"] > score["bruno"] && score["bruno"] > score["airport"] && score["airport"] > 0) {
+		t.Fatalf("expected carla > bruno > airport, got carla=%v bruno=%v airport=%v", score["carla"], score["bruno"], score["airport"])
+	}
+}
+
+// Aggiornare un arco tocca solo ciò che cambia: gli indici di proprietà seguono
+// i valori nuovi, i vecchi spariscono, e chi rilegge vede l'ultima versione.
+func TestGraphEdgeUpdateKeepsIndexesAndReadsCurrent(t *testing.T) {
+	db := newRecallTestDB(t)
+	props := func(raw string) string { return base64.StdEncoding.EncodeToString([]byte(raw)) }
+	set := func(weight float64, raw string) {
+		assertCommandPrefix(t, db, fmt.Sprintf("GRAPH_EDGE_SET from=a to=b type=r weight=%g props=%s", weight, props(raw)), "SUCCESS")
+	}
+	indexed := func() int {
+		results, _, err := db.PairScanWithOptions([]byte(graphEdgeIndexPrefix), 100, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(results)
+	}
+	set(0.5, `{"colour":"red","size":"s"}`)
+	if got := indexed(); got != 2 {
+		t.Fatalf("indexed %d properties, want 2", got)
+	}
+	for _, step := range []struct {
+		weight float64
+		raw    string
+		rows   int
+	}{{0.6, `{"colour":"blue","size":"s"}`, 2}, {0.7, `{"size":"s"}`, 1}, {0.8, `{"size":"s","kind":"k"}`, 2}} {
+		set(step.weight, step.raw)
+		if got := indexed(); got != step.rows {
+			t.Fatalf("after %s: %d index rows, want %d", step.raw, got, step.rows)
+		}
+		edge, found, err := db.graphGetEdge("a", "b", "r", true)
+		if err != nil || !found || edge.Weight != step.weight {
+			t.Fatalf("read %+v (%v, %v), want weight %g", edge, found, err, step.weight)
+		}
+	}
+	// Senza props= le proprietà restano, indici compresi.
+	assertCommandPrefix(t, db, "GRAPH_EDGE_SET from=a to=b type=r weight=0.9", "SUCCESS")
+	if got := indexed(); got != 2 {
+		t.Fatalf("a weight-only update left %d index rows, want 2", got)
+	}
+}

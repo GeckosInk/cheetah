@@ -70,7 +70,11 @@ const (
 
 	// Per-database format marker (pairs/format.dat) magic. Distinguishes an
 	// adaptive-format directory from a legacy headerless one and pins the stride.
-	PairFormatFileMagic   = "CHPF"
+	PairFormatFileMagic = "CHPF"
+	// Nodi nel contenitore condiviso (pair_pack.go). È un magic diverso e non
+	// una versione, perché i binari precedenti non guardavano il byte di
+	// versione: così rifiutano la cartella invece di leggerla come vuota.
+	PairPackedFormatMagic = "CHPK"
 	PairFormatFileVersion = 1
 )
 

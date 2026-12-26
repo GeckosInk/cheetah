@@ -73,6 +73,19 @@ func (c pairBranchCodec) decode(index uint32) ([]byte, bool) {
 	return nil, false
 }
 
+// appendChunk accoda a path i byte del ramo: è decode senza allocazioni, per le
+// visite che costruiscono il percorso in un buffer riusato.
+func (c *pairBranchCodec) appendChunk(path []byte, index uint32) []byte {
+	if c.chunkBytes == 1 {
+		return append(path, byte(index))
+	}
+	if narrow := uint32(c.offsets[2]); index >= narrow {
+		value := index - narrow
+		return append(path, byte(value>>8), byte(value))
+	}
+	return append(path, byte(index))
+}
+
 func (c pairBranchCodec) walkKey(key []byte, fn func(index uint32, chunk []byte, isLast bool) error) error {
 	if len(key) == 0 {
 		return errors.New("empty key")

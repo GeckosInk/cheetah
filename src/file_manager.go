@@ -646,9 +646,18 @@ type sectorEntry struct {
 	// flag (dirty), ma è un RWMutex: due lettori non si escludono, quindi da
 	// solo non basta a serializzare due scritture sullo stesso settore né una
 	// scrittura contro la copia che il flusher porta su disco.
-	dataMu     sync.RWMutex
-	data       []byte
-	dirty      bool
+	dataMu sync.RWMutex
+	data   []byte
+	dirty  bool
+	// version conta le scritture (sotto cacheMu): il flusher dichiara pulito il
+	// settore solo se è ancora alla versione che ha copiato. Prima il confronto
+	// era sull'orario dell'ultima scrittura, che due scritture nello stesso
+	// microsecondo condividono.
+	version uint64
+	// flushMu serializza le scritture su disco dello stesso settore: con due
+	// flush in volo la copia più vecchia poteva arrivare per ultima e restare
+	// su disco con il settore già dichiarato pulito.
+	flushMu    sync.Mutex
 	lastAccess int64
 	lastWrite  int64
 	readHits   uint64
@@ -1051,6 +1060,53 @@ func (mf *ManagedFile) readWithCache(file *os.File, p []byte, off int64) (int, e
 	return read, nil
 }
 
+// readThrough legge senza far entrare settori in cache: un settore già presente
+// (forse sporco) viene copiato, il resto arriva da una pread della sola parte
+// richiesta. Serve a chi tiene già in memoria la propria copia di ciò che legge
+// — i nodi del trie — dove caricare 4 KiB per usarne 256 riempirebbe la cache
+// di scrittura di settori che nessuno rilegge.
+//
+// Ciò che manca oltre la fine del file si legge zero. Chi chiama deve già
+// escludere scritture concorrenti sullo stesso intervallo.
+func (mf *ManagedFile) readThrough(p []byte, off int64) error {
+	file, lease, err := mf.acquireHandle()
+	if err != nil {
+		return err
+	}
+	defer lease.release()
+	for read := 0; read < len(p); {
+		at := off + int64(read)
+		chunk := int(min64(mf.sectorSize-at%mf.sectorSize, int64(len(p)-read)))
+		part := p[read : read+chunk]
+		mf.cacheMu.RLock()
+		entry := mf.sectors[uint64(at/mf.sectorSize)]
+		mf.cacheMu.RUnlock()
+		if entry != nil {
+			entry.readInto(part, at%mf.sectorSize)
+		} else {
+			n, err := file.ReadAt(part, at)
+			if err != nil && err != io.EOF {
+				return err
+			}
+			clear(part[n:])
+		}
+		read += chunk
+	}
+	return nil
+}
+
+// flushRange porta subito al sistema operativo i settori sporchi che coprono
+// l'intervallo, senza fsync. Dà un ordine fra due scritture altrimenti
+// asincrone: prima il dato, poi il puntatore che lo rende raggiungibile.
+func (mf *ManagedFile) flushRange(off, size int64) {
+	if !mf.cacheEnabled.Load() || size <= 0 {
+		return
+	}
+	for sector := off / mf.sectorSize; sector <= (off+size-1)/mf.sectorSize; sector++ {
+		mf.flushSectorImmediate(uint64(sector))
+	}
+}
+
 func (mf *ManagedFile) WriteAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -1081,25 +1137,70 @@ func (mf *ManagedFile) writeWithCache(file *os.File, p []byte, off int64) (int, 
 		if err != nil {
 			return written, err
 		}
-		entry.writeFrom(p[written:written+chunk], sectorOffset)
-		mf.markDirty(sectorIdx)
-		written += chunk
+		stored, cached := mf.storeInSector(entry, sectorIdx, p[written:written+chunk], sectorOffset)
+		if !cached {
+			// La cache è stata spenta mentre scrivevamo: il resto va diretto.
+			n, err := file.WriteAt(p[written:], off+int64(written))
+			return written + n, err
+		}
+		if stored {
+			written += chunk
+		}
 	}
 	return written, nil
 }
 
+// storeInSector copia p nel settore e lo marca sporco in un solo passo sotto
+// cacheMu. I due gesti erano separati, e in mezzo il settore era ancora pulito:
+// uno sfratto poteva toglierlo dalla mappa e la marcatura ne creava uno nuovo
+// pieno di zeri, che finiva su disco al posto dei dati. stored è falso quando
+// il settore non è più quello in cache e va ripreso; cached lo è quando la
+// cache non c'è più.
+func (mf *ManagedFile) storeInSector(entry *sectorEntry, idx int64, p []byte, offset int64) (stored, cached bool) {
+	key := uint64(idx)
+	ts := coarseNowNanos()
+	mf.cacheMu.Lock()
+	if !mf.cacheEnabled.Load() || mf.sectors == nil {
+		mf.cacheMu.Unlock()
+		return false, false
+	}
+	if mf.sectors[key] != entry {
+		mf.cacheMu.Unlock()
+		return false, true
+	}
+	entry.writeFrom(p, offset)
+	entry.dirty = true
+	entry.version++
+	atomic.StoreInt64(&entry.lastAccess, ts)
+	atomic.StoreInt64(&entry.lastWrite, ts)
+	entry.writeHits++
+	mf.cacheMu.Unlock()
+	mf.recordWrite(time.Unix(0, ts))
+	mf.queueFlush(key)
+	return true, true
+}
+
 func (mf *ManagedFile) ensureSector(file *os.File, idx int64) (*sectorEntry, error) {
 	entry, err := mf.getSector(file, idx)
-	if entry != nil || err != io.EOF {
-		return entry, err
+	if entry != nil {
+		// Un settore a cavallo della fine del file arriva insieme a io.EOF, ma
+		// per chi scrive è un settore come gli altri.
+		return entry, nil
+	}
+	if err != io.EOF {
+		return nil, err
 	}
 	// create zero-filled sector when EOF and no data
 	mf.cacheMu.Lock()
 	defer mf.cacheMu.Unlock()
 	entry, ok := mf.sectors[uint64(idx)]
 	if !ok {
+		if mf.sectors == nil {
+			mf.sectors = make(map[uint64]*sectorEntry)
+		}
 		entry = &sectorEntry{data: make([]byte, mf.sectorSize)}
 		mf.sectors[uint64(idx)] = entry
+		mf.evictIfNeeded(uint64(idx))
 	}
 	atomic.StoreInt64(&entry.lastAccess, time.Now().UnixNano())
 	return entry, nil
@@ -1150,13 +1251,16 @@ func (mf *ManagedFile) getSector(file *os.File, idx int64) (*sectorEntry, error)
 	atomic.StoreInt64(&entry.lastAccess, ts)
 	entry.readHits = 1
 	mf.sectors[key] = entry
-	mf.evictIfNeeded()
+	mf.evictIfNeeded(key)
 	mf.cacheMu.Unlock()
 	mf.recordRead(time.Unix(0, ts))
 	return entry, err
 }
 
-func (mf *ManagedFile) evictIfNeeded() {
+// evictIfNeeded riporta la cache sotto il tetto. keep è il settore appena
+// caricato: ha un solo accesso, quindi il punteggio più basso, e senza
+// l'eccezione sarebbe il primo a uscire proprio mentre il chiamante lo usa.
+func (mf *ManagedFile) evictIfNeeded(keep uint64) {
 	if len(mf.sectors) <= mf.maxSectors {
 		return
 	}
@@ -1172,7 +1276,7 @@ func (mf *ManagedFile) evictIfNeeded() {
 	}
 	candidates := make([]candidate, 0, len(mf.sectors))
 	for key, entry := range mf.sectors {
-		if entry == nil || entry.dirty {
+		if entry == nil || entry.dirty || key == keep {
 			continue
 		}
 		score := usageScore(entry, now, cfg)
@@ -1182,35 +1286,16 @@ func (mf *ManagedFile) evictIfNeeded() {
 		return
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].score < candidates[j].score })
+	// Si libera un ottavo in più dell'eccesso: valutare e ordinare tutti i
+	// settori per cacciarne uno solo rifaceva l'intero lavoro a ogni miss, che
+	// su un file condiviso da migliaia di nodi è quasi ogni scrittura.
+	excess += mf.maxSectors / 8
 	if excess > len(candidates) {
 		excess = len(candidates)
 	}
 	for i := 0; i < excess; i++ {
 		delete(mf.sectors, candidates[i].key)
 	}
-}
-
-func (mf *ManagedFile) markDirty(idx int64) {
-	key := uint64(idx)
-	now := time.Now()
-	ts := now.UnixNano()
-	shouldRecord := false
-	mf.cacheMu.Lock()
-	entry, ok := mf.sectors[key]
-	if !ok {
-		entry = &sectorEntry{data: make([]byte, mf.sectorSize)}
-		mf.sectors[key] = entry
-	}
-	entry.dirty = true
-	atomic.StoreInt64(&entry.lastAccess, ts)
-	atomic.StoreInt64(&entry.lastWrite, ts)
-	entry.writeHits++
-	shouldRecord = true
-	mf.cacheMu.Unlock()
-	if shouldRecord {
-		mf.recordWrite(now)
-	}
-	mf.queueFlush(key)
 }
 
 func (mf *ManagedFile) queueFlush(key uint64) {
@@ -1242,7 +1327,12 @@ func (mf *ManagedFile) flushSectorInternal(key uint64, force bool) {
 	for {
 		delay, hasData := mf.flushDelayForKey(key)
 		if !hasData {
+			// Come sotto: tolta la prenotazione si riguarda, perché chi ha
+			// scritto nel frattempo l'ha trovata ancora presa.
 			mf.clearPendingKey(key)
+			if _, dirtied := mf.flushDelayForKey(key); dirtied {
+				mf.queueFlush(key)
+			}
 			return
 		}
 		if force || delay <= 0 {
@@ -1251,45 +1341,51 @@ func (mf *ManagedFile) flushSectorInternal(key uint64, force bool) {
 		time.Sleep(delay)
 	}
 
+	// La prenotazione si toglie prima di copiare: una scrittura che arriva da
+	// qui in poi trova la coda libera e si prenota da sola. Toglierla alla fine
+	// lasciava sporco e senza flush il settore scritto in quell'ultimo tratto.
+	mf.clearPendingKey(key)
 	file, lease, err := mf.acquireHandle()
 	if err != nil {
-		mf.clearPendingKey(key)
 		return
 	}
 	defer lease.release()
+	if !mf.flushEntry(file, key) {
+		mf.queueFlush(key)
+	}
+}
+
+// flushEntry scrive il settore se è sporco. Restituisce false se c'è ancora
+// qualcosa da scrivere.
+func (mf *ManagedFile) flushEntry(file *os.File, key uint64) bool {
 	mf.cacheMu.RLock()
-	entry, ok := mf.sectors[key]
-	dirty := ok && entry.dirty
+	entry := mf.sectors[key]
+	mf.cacheMu.RUnlock()
+	if entry == nil {
+		return true
+	}
+	entry.flushMu.Lock()
+	defer entry.flushMu.Unlock()
+	mf.cacheMu.RLock()
+	dirty, version := entry.dirty, entry.version
 	var buf []byte
-	var flushedWrite int64
 	if dirty {
-		flushedWrite = atomic.LoadInt64(&entry.lastWrite)
 		buf = entry.clone()
 	}
 	mf.cacheMu.RUnlock()
 	if !dirty {
-		mf.clearPendingKey(key)
-		return
+		return true
 	}
-	_, err = file.WriteAt(buf, int64(key)*mf.sectorSize)
-	needsRetry := false
-	if err == nil {
-		mf.cacheMu.Lock()
-		if entry, ok := mf.sectors[key]; ok {
-			if atomic.LoadInt64(&entry.lastWrite) == flushedWrite {
-				entry.dirty = false
-			} else if entry.dirty {
-				needsRetry = true
-			}
-		}
-		mf.cacheMu.Unlock()
-	} else {
-		needsRetry = true
+	if _, err := file.WriteAt(buf, int64(key)*mf.sectorSize); err != nil {
+		return false
 	}
-	mf.clearPendingKey(key)
-	if needsRetry {
-		mf.queueFlush(key)
+	mf.cacheMu.Lock()
+	defer mf.cacheMu.Unlock()
+	if entry.version != version {
+		return false
 	}
+	entry.dirty = false
+	return true
 }
 
 func (mf *ManagedFile) flushDelayForKey(key uint64) (time.Duration, bool) {
@@ -1325,8 +1421,13 @@ func (mf *ManagedFile) clearPendingKey(key uint64) {
 }
 
 func (mf *ManagedFile) Flush() {
+	mf.flushDirtySectors()
+	mf.syncHandle()
+}
+
+// flushDirtySectors scrive i settori sporchi senza fsync.
+func (mf *ManagedFile) flushDirtySectors() {
 	if !mf.cacheEnabled.Load() {
-		mf.syncHandle()
 		return
 	}
 	mf.cacheMu.RLock()
@@ -1340,7 +1441,32 @@ func (mf *ManagedFile) Flush() {
 	for _, key := range dirtyKeys {
 		mf.flushSectorImmediate(key)
 	}
-	mf.syncHandle()
+}
+
+// flushRemainingSectors scrive ciò che è ancora sporco a cache già spenta.
+func (mf *ManagedFile) flushRemainingSectors() {
+	mf.cacheMu.RLock()
+	var keys []uint64
+	for key, entry := range mf.sectors {
+		if entry.dirty {
+			keys = append(keys, key)
+		}
+	}
+	mf.cacheMu.RUnlock()
+	if len(keys) == 0 {
+		return
+	}
+	file, lease, err := mf.acquireHandle()
+	if err != nil {
+		logErrorf("flush %s: %v", mf.path, err)
+		return
+	}
+	defer lease.release()
+	for _, key := range keys {
+		if !mf.flushEntry(file, key) {
+			logErrorf("flush %s: sector %d not written", mf.path, key)
+		}
+	}
 }
 
 func (mf *ManagedFile) Close() {
@@ -1372,9 +1498,14 @@ func (mf *ManagedFile) SetCacheEnabled(enabled bool) {
 		mf.syncHandle()
 		return
 	}
-	mf.Flush()
+	mf.flushDirtySectors()
 	mf.cacheEnabled.Store(false)
 	mf.opts.CacheEnabled = false
+	// Da qui nessuno sporca più settori (storeInSector ricontrolla il flag
+	// sotto cacheMu): un secondo passaggio raccoglie quelli scritti durante il
+	// primo, che altrimenti sparirebbero con la mappa.
+	mf.flushRemainingSectors()
+	mf.syncHandle()
 	mf.cacheMu.Lock()
 	mf.sectors = nil
 	mf.cacheMu.Unlock()
@@ -1464,7 +1595,11 @@ func (mf *ManagedFile) flushAndDrop(key uint64) bool {
 	mf.flushSectorImmediate(key)
 	mf.cacheMu.Lock()
 	defer mf.cacheMu.Unlock()
-	if _, ok := mf.sectors[key]; ok {
+	if entry, ok := mf.sectors[key]; ok {
+		if entry.dirty {
+			// Riscritto dopo il flush: buttarlo adesso perderebbe la scrittura.
+			return false
+		}
 		// Solo rimozione dalla mappa: azzerare entry.data correrebbe con un
 		// lettore che ha già il puntatore all'entry. Il GC la libera appena
 		// nessuno la riferisce.
@@ -1536,6 +1671,9 @@ type ioAverages struct {
 	// il nodo radice del trie non prende più un mutex a ogni settore letto.
 	pendingReads atomic.Uint64
 	pendingTick  atomic.Int64
+	// Stesso conto per le scritture.
+	pendingWrites    atomic.Uint64
+	pendingWriteTick atomic.Int64
 }
 
 func newIOAverages(window time.Duration) *ioAverages {
@@ -1571,9 +1709,22 @@ func (avg *ioAverages) recordWrite(count float64, now time.Time) {
 	if avg == nil {
 		return
 	}
+	ts := now.UnixNano()
+	if count >= 1 && count == math.Trunc(count) && avg.pendingWriteTick.Load() == ts {
+		avg.pendingWrites.Add(uint64(count))
+		return
+	}
 	avg.mu.Lock()
 	defer avg.mu.Unlock()
+	avg.foldWritesLocked()
+	avg.pendingWriteTick.Store(ts)
 	avg.writes.add(count, now, avg.window)
+}
+
+func (avg *ioAverages) foldWritesLocked() {
+	if n := avg.pendingWrites.Swap(0); n > 0 {
+		avg.writes.add(float64(n), time.Unix(0, avg.pendingWriteTick.Load()), avg.window)
+	}
 }
 
 func (avg *ioAverages) needScore(cfg cachePolicyConfig) float64 {
@@ -1583,6 +1734,7 @@ func (avg *ioAverages) needScore(cfg cachePolicyConfig) float64 {
 	avg.mu.Lock()
 	defer avg.mu.Unlock()
 	avg.foldReadsLocked()
+	avg.foldWritesLocked()
 	return avg.writes.value*cfg.writeWeight + avg.reads.value*cfg.readWeight
 }
 

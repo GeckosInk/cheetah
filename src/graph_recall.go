@@ -56,8 +56,15 @@ const (
 	// Pavimento assoluto: esiste solo perché seguire un arco a attivazione zero
 	// non è mai lavoro utile, non per limitare la spesa.
 	graphRecallEpsilonActivation = 1e-9
-	graphRecallDefaultSeedLimit  = 8
-	graphRecallMaxSeeds          = 32
+	// Fino a questo numero di legami un nodo di passaggio non smorza niente.
+	graphRecallFreeFan = 8
+	// Quanto pesa, nel punteggio lessicale, una parola della domanda che il
+	// nodo non ha. Le parole in più del nodo pesano invece per intero: una
+	// frase nomina più cose, e il nodo che ne copre una per bene non deve
+	// scontare tutte le altre. Su domande di una parola non cambia niente.
+	graphRecallUnmatchedQueryWeight = 0.1
+	graphRecallDefaultSeedLimit     = 8
+	graphRecallMaxSeeds             = 32
 	// Oltre questo numero di tipi conviene una scansione unica filtrata a valle
 	// invece di N scansioni con prefisso tipizzato.
 	graphRecallMaxTypeScans = 8
@@ -71,6 +78,9 @@ const (
 	graphRecallDefaultReferences = 32
 	graphRecallMaxReferences     = 256
 	graphRecallMaxCacheLimit     = 256
+	// La forza di una scorciatoia passa dal formato su disco e torna
+	// arrotondata: entro questo scarto è la stessa.
+	graphRecallCachedTolerance = 1e-3
 
 	graphSimilarDefaultLimit     = 32
 	graphSimilarDefaultPrecision = 0.05
@@ -80,6 +90,8 @@ const (
 	// Quanti contesti condivisi vengono mostrati per candidato (il conteggio
 	// resta intero).
 	graphSimilarSharedSample = 8
+	// Quanto conta un vicino comune raggiunto con una relazione diversa.
+	graphSimilarOtherRelation = 0.5
 )
 
 // Tipi d'arco che dichiarano identità invece di relazione: attraversarli non
@@ -123,28 +135,6 @@ func graphRecallTokenSet(raw string) map[string]struct{} {
 		set[token] = struct{}{}
 	}
 	return set
-}
-
-// graphRecallJaccard misura quanto due insiemi di parole si sovrappongono.
-func graphRecallJaccard(left map[string]struct{}, right map[string]struct{}) float64 {
-	if len(left) == 0 || len(right) == 0 {
-		return 0
-	}
-	small, large := left, right
-	if len(large) < len(small) {
-		small, large = large, small
-	}
-	shared := 0
-	for token := range small {
-		if _, ok := large[token]; ok {
-			shared++
-		}
-	}
-	if shared == 0 {
-		return 0
-	}
-	union := len(left) + len(right) - shared
-	return float64(shared) / float64(union)
 }
 
 func graphRecallClamp01(value float64) float64 {
@@ -1096,7 +1086,9 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 			if extraIDTokens < 0 {
 				extraIDTokens = 0
 			}
-			denominator := totalQueryWeight + averageWeight*float64(extraIDTokens)
+			denominator := evidenceWeight +
+				graphRecallUnmatchedQueryWeight*max(0, totalQueryWeight-evidenceWeight) +
+				averageWeight*float64(extraIDTokens)
 			score := 0.0
 			if denominator > 0 {
 				score = graphRecallClamp01(evidenceWeight / denominator)
@@ -1308,6 +1300,14 @@ func (run *graphRecallRun) touch(
 	}
 	trace, ok := node.Traces[seed]
 	if ok && trace.Activation >= activation {
+		// Una scorciatoia ritrovata per davvero cede il posto al cammino vero,
+		// a parità di forza: `via` mostra la prova invece del ricordo, e solo
+		// così la cache può contarla come riscoperta (vedi observeRun). Il nodo
+		// è già stato espanso, quindi non torna in frontiera.
+		if trace.HasEdge && trace.Edge.Cached && hasEdge && !edge.Cached &&
+			activation >= trace.Activation*(1-graphRecallCachedTolerance) {
+			trace.Hops, trace.Depth, trace.Parent, trace.Edge = hops, depth, parent, edge
+		}
 		return false
 	}
 	node.Traces[seed] = &graphRecallTrace{
@@ -1415,6 +1415,18 @@ func (db *Database) graphRecallInjectCache(
 	return injected
 }
 
+// graphRecallFanFactor smorza l'attivazione che attraversa un nodo molto
+// collegato: chi è vicino a tutto non dice niente di chi gli sta accanto, e
+// senza questo freno due argomenti qualsiasi si incontrano sempre nello stesso
+// hub. Vale solo per i nodi di passaggio, mai per i semi: i loro vicini sono
+// ciò che è stato chiesto, e a un hop l'attivazione resta seme × arco.
+func graphRecallFanFactor(degree int) float64 {
+	if degree <= graphRecallFreeFan {
+		return 1
+	}
+	return math.Sqrt(graphRecallFreeFan / float64(degree))
+}
+
 func (db *Database) graphRecallSpread(
 	resolutions []graphRecallSeedResolution,
 	opts *graphRecallOptions,
@@ -1469,21 +1481,46 @@ func (db *Database) graphRecallSpread(
 	// da lì con il budget ancora intero. È tutta la ragione della cache.
 	frontier = append(frontier, db.graphRecallInjectCache(run, resolutions, opts, floor)...)
 
+	// I legami di un nodo si leggono una volta per recall: ogni seme che ci
+	// passa li ritrova qui, e il budget paga la lettura, non il passaggio.
+	known := make(map[string][]graphRecallLink)
+	type step struct{ node, seed string }
 	budget := opts.Budget
 	for hop := 1; hop <= opts.Hops && len(frontier) > 0; hop++ {
+		// Prima i cammini più forti: quando il budget finisce, a restare fuori
+		// sono i più deboli. L'ordine totale rende identiche due recall uguali.
+		sort.Slice(frontier, func(i, j int) bool {
+			left, right := &frontier[i], &frontier[j]
+			if left.Activation != right.Activation {
+				return left.Activation > right.Activation
+			}
+			if left.NodeID != right.NodeID {
+				return left.NodeID < right.NodeID
+			}
+			return left.Seed < right.Seed
+		})
 		var next []graphRecallFrontierItem
+		queued := make(map[step]int)
 		for _, item := range frontier {
 			if budget <= 0 {
 				run.Truncated = true
 				break
 			}
-			links, err := db.graphRecallLinks(item.NodeID, opts)
-			if err != nil {
-				return nil, err
+			links, ok := known[item.NodeID]
+			if !ok {
+				var err error
+				if links, err = db.graphRecallLinks(item.NodeID, opts); err != nil {
+					return nil, err
+				}
+				known[item.NodeID] = links
+				run.Expanded++
+				run.Hydrated += len(links)
+				budget -= len(links) + 1
 			}
-			run.Expanded++
-			run.Hydrated += len(links)
-			budget -= len(links) + 1
+			fan := 1.0
+			if _, origin := run.Origins[item.NodeID]; !origin {
+				fan = graphRecallFanFactor(len(links))
+			}
 			if progress != nil {
 				completed := opts.Budget - budget
 				if completed > opts.Budget {
@@ -1492,14 +1529,16 @@ func (db *Database) graphRecallSpread(
 				progress(completed, opts.Budget)
 			}
 			for i := range links {
-				link := links[i]
+				link := &links[i]
 				synonym := opts.isSynonymType(link.Edge.Type)
 				depth := item.Depth + 1
+				carried := item.Activation * fan
 				if synonym {
 					depth = item.Depth
+					carried = item.Activation
 				}
 				decay := opts.effectiveDecay(link.Edge.Type, synonym)
-				activation := item.Activation * decay * graphRecallAffinity(&link.Edge)
+				activation := carried * decay * graphRecallAffinity(&link.Edge)
 				if activation < floor {
 					continue
 				}
@@ -1507,12 +1546,21 @@ func (db *Database) graphRecallSpread(
 					continue
 				}
 				if hop < opts.Hops {
-					next = append(next, graphRecallFrontierItem{
+					reached := graphRecallFrontierItem{
 						NodeID:     link.Peer,
 						Seed:       item.Seed,
 						Activation: activation,
 						Depth:      depth,
-					})
+					}
+					// touch ha già detto che questo cammino è il migliore: quello
+					// in coda per lo stesso nodo e seme è superato.
+					at := step{link.Peer, item.Seed}
+					if position, ok := queued[at]; ok {
+						next[position] = reached
+					} else {
+						queued[at] = len(next)
+						next = append(next, reached)
+					}
 				}
 			}
 		}
@@ -1776,15 +1824,15 @@ func (db *Database) executeGraphRecall(
 		return nil, err
 	}
 	resolved := 0
-	origins := make([]string, 0, resolved)
 	for _, resolution := range resolutions {
 		resolved += len(resolution.Matches)
-		for _, match := range resolution.Matches {
-			origins = append(origins, match.ID)
-		}
 	}
+	origins := graphCacheOrigins(resolutions)
 
 	store := db.graphCacheOrNil()
+	// Prima della lettura: una scrittura che arriva durante la diffusione deve
+	// lasciare vecchia la convergenza, non farla sembrare fresca.
+	epoch := store.currentEpoch()
 	signature := ""
 	if store != nil && opts.Cache != graphRecallCacheOff && len(origins) > 0 {
 		signature = graphCacheSignature(origins, opts)
@@ -1831,7 +1879,7 @@ func (db *Database) executeGraphRecall(
 	cacheLinks, cacheCommon := 0, 0
 	if store != nil && opts.Cache != graphRecallCacheOff {
 		cacheState = "miss"
-		cacheLinks, cacheCommon = store.observeRun(run, associations, opts, signature)
+		cacheLinks, cacheCommon = store.observeRun(run, associations, opts, signature, epoch)
 	}
 
 	return graphRecallResponseFields(
@@ -2005,6 +2053,88 @@ func (db *Database) handleGraphSimilar(args string) (string, error) {
 	), nil
 }
 
+// graphSimilarContext è il contesto di un nodo: i suoi vicini, quanto ognuno
+// distingue, e con quale relazione ci è legato.
+type graphSimilarContext struct {
+	peers     []string // in ordine, così il budget taglia sempre negli stessi punti
+	weights   map[string]float64
+	relations map[string]map[graphSimilarRelation]struct{}
+}
+
+type graphSimilarRelation struct{ direction, edgeType string }
+
+func newGraphSimilarContext(links []graphRecallLink) *graphSimilarContext {
+	context := &graphSimilarContext{
+		weights:   make(map[string]float64, len(links)),
+		relations: make(map[string]map[graphSimilarRelation]struct{}, len(links)),
+	}
+	for i := range links {
+		link := &links[i]
+		relations, ok := context.relations[link.Peer]
+		if !ok {
+			relations = make(map[graphSimilarRelation]struct{}, 1)
+			context.relations[link.Peer] = relations
+			context.peers = append(context.peers, link.Peer)
+			context.weights[link.Peer] = 1
+		}
+		relations[graphSimilarRelation{link.Direction, link.Edge.Type}] = struct{}{}
+	}
+	sort.Strings(context.peers)
+	return context
+}
+
+// graphSimilarPeerWeight è il peso di un vicino in comune: condividere un nodo
+// raro dice molto, condividere quello a cui sono collegati tutti quasi niente.
+func graphSimilarPeerWeight(degree int) float64 {
+	return 1 / math.Log(math.E+float64(degree))
+}
+
+// similarity è un Jaccard pesato fra i vicini dei due nodi. Un vicino comune
+// raggiunto con un'altra relazione vale meno: il paese in cui si è nati e
+// quello in cui si trova un aeroporto sono lo stesso nodo, non lo stesso
+// contesto.
+func (context *graphSimilarContext) similarity(links []graphRecallLink) float64 {
+	const (
+		absent = iota
+		otherRelation
+		sameRelation
+	)
+	peers := make(map[string]int, len(links))
+	common := 0
+	for i := range links {
+		link := &links[i]
+		state := otherRelation
+		relations, ok := context.relations[link.Peer]
+		if ok {
+			if _, same := relations[graphSimilarRelation{link.Direction, link.Edge.Type}]; same {
+				state = sameRelation
+			}
+		}
+		if ok && peers[link.Peer] == absent {
+			common++
+		}
+		peers[link.Peer] = max(peers[link.Peer], state)
+	}
+	total, shared := 0.0, 0.0
+	for _, peer := range context.peers {
+		weight := context.weights[peer]
+		total += weight
+		switch peers[peer] {
+		case sameRelation:
+			shared += weight
+		case otherRelation:
+			shared += weight * graphSimilarOtherRelation
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	// Dei vicini che ha solo l'altro nodo non si conosce il grado: pesano
+	// quanto la media di quelli noti.
+	average := total / float64(len(context.peers))
+	return graphRecallClamp01(shared / (total + average*float64(len(peers)-common)))
+}
+
 func (db *Database) graphSimilarMatches(
 	nodeID string,
 	opts *graphRecallOptions,
@@ -2015,19 +2145,18 @@ func (db *Database) graphSimilarMatches(
 	truncated := false
 	shared := make(map[string][]string)
 	sharedCounts := make(map[string]int)
+	sharedWeights := make(map[string]float64)
 	candidates := make(map[string]struct{})
 
-	baseSet := make(map[string]struct{})
+	var base *graphSimilarContext
 	if useContext {
 		baseLinks, err := db.graphRecallLinks(nodeID, opts)
 		if err != nil {
 			return nil, false, err
 		}
 		budget -= len(baseLinks) + 1
-		for _, link := range baseLinks {
-			baseSet[link.Peer] = struct{}{}
-		}
-		for peer := range baseSet {
+		base = newGraphSimilarContext(baseLinks)
+		for _, peer := range base.peers {
 			if budget <= 0 {
 				truncated = true
 				break
@@ -2037,19 +2166,21 @@ func (db *Database) graphSimilarMatches(
 				return nil, false, err
 			}
 			budget -= len(peerLinks) + 1
+			weight := graphSimilarPeerWeight(len(peerLinks))
+			base.weights[peer] = weight
 			// Due archi diversi verso lo stesso nodo restano un contesto solo.
 			reached := make(map[string]struct{}, len(peerLinks))
-			for _, link := range peerLinks {
-				if link.Peer == nodeID {
+			for i := range peerLinks {
+				candidate := peerLinks[i].Peer
+				if _, ok := reached[candidate]; ok || candidate == nodeID {
 					continue
 				}
-				reached[link.Peer] = struct{}{}
-			}
-			for candidate := range reached {
+				reached[candidate] = struct{}{}
 				candidates[candidate] = struct{}{}
 				// Il conteggio dei contesti condivisi serve per intero, l'elenco
 				// solo come campione da mostrare.
 				sharedCounts[candidate]++
+				sharedWeights[candidate] += weight
 				if len(shared[candidate]) < graphSimilarSharedSample {
 					shared[candidate] = append(shared[candidate], peer)
 				}
@@ -2098,7 +2229,7 @@ func (db *Database) graphSimilarMatches(
 	// L'ordine di idratazione conta: il budget può finire prima dei candidati, e
 	// deve finire sui peggiori.
 	sort.Slice(ranked, func(i, j int) bool {
-		leftShared, rightShared := sharedCounts[ranked[i]], sharedCounts[ranked[j]]
+		leftShared, rightShared := sharedWeights[ranked[i]], sharedWeights[ranked[j]]
 		if leftShared != rightShared {
 			return leftShared > rightShared
 		}
@@ -2115,7 +2246,7 @@ func (db *Database) graphSimilarMatches(
 	out := make([]graphSimilarMatch, 0, len(ranked))
 	for _, candidate := range ranked {
 		context := 0.0
-		if useContext && len(baseSet) > 0 {
+		if base != nil && len(base.peers) > 0 {
 			if budget <= 0 {
 				truncated = true
 			} else {
@@ -2124,11 +2255,7 @@ func (db *Database) graphSimilarMatches(
 					return nil, false, err
 				}
 				budget -= len(candidateLinks) + 1
-				candidateSet := make(map[string]struct{}, len(candidateLinks))
-				for _, link := range candidateLinks {
-					candidateSet[link.Peer] = struct{}{}
-				}
-				context = graphRecallJaccard(baseSet, candidateSet)
+				context = base.similarity(candidateLinks)
 			}
 		}
 		lexical := lexicalScores[candidate]

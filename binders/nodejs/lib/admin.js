@@ -32,6 +32,7 @@ const DATABASE_SETTINGS = Object.freeze([
     'sharded_key_slots',
     'key_slot_bits',
     'adaptive_pair_index',
+    'packed_pair_nodes',
     'pair_list_max_bytes',
     'pair_list_max_fill_percent',
     'payload_cache_entries',

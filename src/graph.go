@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -643,13 +644,13 @@ func (db *Database) graphUpsertEdge(request graphEdgeSetRequest) (string, bool, 
 	if err := db.graphPutEdge(record); err != nil {
 		return "", false, err
 	}
-	if existed {
-		if err := db.graphDeleteEdgePropertyIndexes(existingRecord); err != nil {
-			return "", false, err
-		}
-	}
 	if err := db.graphPutEdgePropertyIndexes(record); err != nil {
 		return "", false, err
+	}
+	if existed && request.Props != nil {
+		if err := db.graphDropStalePropertyIndexes(existingRecord, record); err != nil {
+			return "", false, err
+		}
 	}
 	return edgeID, existed, nil
 }
@@ -1530,13 +1531,10 @@ func (db *Database) graphPutEdge(record GraphEdgeRecord) error {
 	if _, err := db.graphUpsertPairPayload(edgeKey, data, false); err != nil {
 		return err
 	}
-	if _, err := db.graphUpsertPairPayload(graphAdjOutPairKey(record.From, record.Type, record.To, record.Directed), edgeKey, true); err != nil {
+	if err := db.graphEnsurePairPayload(graphAdjOutPairKey(record.From, record.Type, record.To, record.Directed), edgeKey); err != nil {
 		return err
 	}
-	if _, err := db.graphUpsertPairPayload(graphAdjInPairKey(record.To, record.Type, record.From, record.Directed), edgeKey, true); err != nil {
-		return err
-	}
-	return nil
+	return db.graphEnsurePairPayload(graphAdjInPairKey(record.To, record.Type, record.From, record.Directed), edgeKey)
 }
 
 func (db *Database) graphGetNode(id string) (GraphNodeRecord, bool, error) {
@@ -1560,19 +1558,60 @@ func (db *Database) graphGetEdge(fromID string, toID string, edgeType string, di
 	return db.graphGetEdgeByPairKey(pairKey)
 }
 
+// graphEdgeMemo è un arco già decodificato, con i byte da cui viene.
+type graphEdgeMemo struct {
+	key     uint64
+	payload []byte
+	record  GraphEdgeRecord
+}
+
+// graphEdgeMemoSlots limita la memoria degli archi decodificati (mappatura
+// diretta sulla chiave assoluta del payload).
+const graphEdgeMemoSlots = 1 << 14
+
+// graphGetEdgeByPairKey legge un arco. Props e Confidence del record possono
+// essere condivisi con altri lettori: chi vuole cambiarli li sostituisce, non
+// li modifica.
+//
+// Il payload si legge sempre, dalla sua cache, e il memo vale solo se i byte
+// sono gli stessi: così nessuna scrittura deve ricordarsi di invalidarlo.
 func (db *Database) graphGetEdgeByPairKey(pairKey []byte) (GraphEdgeRecord, bool, error) {
-	payload, found, err := db.graphGetPayloadByPairKey(pairKey)
+	key, err := db.getPairValue(pairKey)
+	if err != nil {
+		if errors.Is(err, errPairNotFound) {
+			return GraphEdgeRecord{}, false, nil
+		}
+		return GraphEdgeRecord{}, false, err
+	}
+	payload, err := db.readValuePayload(key)
 	if err != nil {
 		return GraphEdgeRecord{}, false, err
 	}
-	if !found {
-		return GraphEdgeRecord{}, false, nil
+	slot := uint32(key % graphEdgeMemoSlots)
+	if memo := db.graphEdges.load(slot); memo != nil && memo.key == key && bytes.Equal(memo.payload, payload) {
+		return memo.record, true, nil
 	}
-	var record GraphEdgeRecord
-	if err := json.Unmarshal(payload, &record); err != nil {
+	memo := &graphEdgeMemo{key: key, payload: payload}
+	if err := json.Unmarshal(payload, &memo.record); err != nil {
 		return GraphEdgeRecord{}, false, err
 	}
-	return record, true, nil
+	db.graphEdges.slot(slot).Store(memo)
+	return memo.record, true, nil
+}
+
+// graphEnsurePairPayload scrive una riga d'indice solo se manca o se dice altro.
+// Adiacenze e indici di proprietà non cambiano quando cambia l'arco che
+// indicano, e riscriverli identici a ogni aggiornamento costava più dell'arco.
+func (db *Database) graphEnsurePairPayload(pairKey []byte, payload []byte) error {
+	existing, found, err := db.graphGetPayloadByPairKey(pairKey)
+	if err != nil {
+		return err
+	}
+	if found && bytes.Equal(existing, payload) {
+		return nil
+	}
+	_, err = db.graphUpsertPairPayload(pairKey, payload, true)
+	return err
 }
 
 func (db *Database) graphDeleteEdge(record GraphEdgeRecord) error {
@@ -1600,7 +1639,25 @@ func (db *Database) graphPutEdgePropertyIndexes(record GraphEdgeRecord) error {
 	}
 	edgeKey := graphEdgePairKey(record.From, record.To, record.Type, record.Directed)
 	for _, pairKey := range entries {
-		if _, err := db.graphUpsertPairPayload(pairKey, edgeKey, true); err != nil {
+		if err := db.graphEnsurePairPayload(pairKey, edgeKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// graphDropStalePropertyIndexes toglie le righe d'indice che la nuova versione
+// di un arco non ha più.
+func (db *Database) graphDropStalePropertyIndexes(previous GraphEdgeRecord, next GraphEdgeRecord) error {
+	keep := make(map[string]struct{})
+	for _, pairKey := range graphBuildEdgeIndexEntries(next) {
+		keep[string(pairKey)] = struct{}{}
+	}
+	for _, pairKey := range graphBuildEdgeIndexEntries(previous) {
+		if _, ok := keep[string(pairKey)]; ok {
+			continue
+		}
+		if _, err := db.graphDeletePairAndPayload(pairKey); err != nil {
 			return err
 		}
 	}
@@ -1760,10 +1817,12 @@ func (db *Database) graphEnsureNode(id string) error {
 	if id == "" {
 		return fmt.Errorf("empty_node_id")
 	}
-	if _, ok, err := db.graphGetNode(id); err != nil {
-		return err
-	} else if ok {
+	// Basta che il nome esista: decodificare il nodo intero, reference comprese,
+	// era metà del costo di aggiungere un arco fra nodi già noti.
+	if _, err := db.getPairValue(graphNodePairKey(id)); err == nil {
 		return nil
+	} else if !errors.Is(err, errPairNotFound) {
+		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	record := GraphNodeRecord{

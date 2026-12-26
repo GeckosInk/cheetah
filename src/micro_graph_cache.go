@@ -315,16 +315,15 @@ func (db *Database) microGraphCacheCommon(args microArgs) (microResponse, error)
 	if err != nil {
 		return microSilent(), err
 	}
+	// Il decadimento appreso fa parte della firma: senza prepararlo come fa la
+	// recall, una convergenza calcolata con un fattore diverso da 1 non si
+	// ritroverebbe più.
+	db.graphPrepareRecallDecay(&opts)
 	resolutions, _, err := db.graphResolveRecallSeeds(&opts)
 	if err != nil {
 		return microSilent(), err
 	}
-	origins := make([]string, 0, len(resolutions))
-	for _, resolution := range resolutions {
-		for _, match := range resolution.Matches {
-			origins = append(origins, match.ID)
-		}
-	}
+	origins := graphCacheOrigins(resolutions)
 	if len(origins) == 0 {
 		return microFail("no_seed_resolved"), nil
 	}
@@ -388,11 +387,11 @@ func (db *Database) microGraphCachePut(args microArgs) (microResponse, error) {
 	}
 
 	key := graphCacheLinkKey(fromID, toID)
-	lock := store.entryLock(key)
-	lock.Lock()
-	defer lock.Unlock()
+	stripe := store.stripe(key)
+	stripe.Lock()
+	defer stripe.Unlock()
 	now := store.unixNow()
-	entry, found := store.read(key)
+	entry, found := store.readLocked(stripe, key)
 	if found {
 		entry.Observations++
 		entry.Refreshed = now
@@ -417,7 +416,7 @@ func (db *Database) microGraphCachePut(args microArgs) (microResponse, error) {
 		}
 		store.invalidateEntrySweep()
 	}
-	if err := store.write(key, &entry); err != nil {
+	if err := store.writeLocked(stripe, key, &entry); err != nil {
 		if !found {
 			store.cancelEntrySlot()
 		}
@@ -514,13 +513,16 @@ func (db *Database) microDelGraphCache(args microArgs) (microResponse, error) {
 	// dopo PairPurge lascerebbe una finestra in cui la passata può adottare una
 	// riga già scomparsa e poi sottrarla una seconda volta.
 	store.invalidateEntrySweep()
+	unlock := store.lockAll()
 	for _, prefix := range prefixes {
 		count, err := db.PairPurgeWithOptions([]byte(prefix), limit, true)
 		if err != nil {
+			unlock()
 			return microSilent(), err
 		}
 		removed += count
 	}
+	unlock()
 	// L'epoca sopravvive di proposito: è il contatore delle scritture del grafo,
 	// non una voce di cache, e azzerarlo farebbe passare per fresca ogni
 	// convergenza scritta prima di adesso. Uno scope parziale conserva invece il

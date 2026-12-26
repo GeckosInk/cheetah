@@ -16,6 +16,7 @@ import (
 type pairFormat struct {
 	stride         int  // pair_index_bytes (1 or 2)
 	adaptive       bool // adaptive LIST/DENSE container enabled
+	packed         bool // nodi nel contenitore condiviso invece che in un file ciascuno
 	listMaxBytes   int  // LIST densify byte budget
 	listMaxFillPct int  // optional extra densify cap, % of capacity (0 = off)
 }
@@ -52,6 +53,7 @@ func resolvePairFormat(pairDir string, cfg DatabaseConfig) (pairFormat, error) {
 	meta = pairFormat{
 		stride:         cfg.PairIndexBytes,
 		adaptive:       cfg.AdaptivePairIndex,
+		packed:         cfg.AdaptivePairIndex && cfg.PackedPairNodes,
 		listMaxBytes:   cfg.PairListMaxBytes,
 		listMaxFillPct: cfg.PairListMaxFillPercent,
 	}
@@ -87,13 +89,21 @@ func loadPairFormat(path string) (pairFormat, bool, error) {
 		}
 		return pairFormat{}, false, err
 	}
-	if len(data) < pairFormatFileSize || string(data[0:4]) != PairFormatFileMagic {
+	if len(data) < pairFormatFileSize {
 		return pairFormat{}, false, fmt.Errorf("corrupt_pair_format_marker: %q", path)
+	}
+	magic := string(data[0:4])
+	if magic != PairFormatFileMagic && magic != PairPackedFormatMagic {
+		return pairFormat{}, false, fmt.Errorf("corrupt_pair_format_marker: %q", path)
+	}
+	if data[4] != PairFormatFileVersion {
+		return pairFormat{}, false, fmt.Errorf("unsupported_pair_format_version: %q version %d", path, data[4])
 	}
 	// layout: magic[4] version[4] adaptive[5] stride[6] listMaxFillPct[7] listMaxBytes[8:12]
 	meta := pairFormat{
 		stride:         int(data[6]),
 		adaptive:       data[5] != 0,
+		packed:         magic == PairPackedFormatMagic,
 		listMaxFillPct: int(data[7]),
 		listMaxBytes:   int(binary.BigEndian.Uint32(data[8:12])),
 	}
@@ -104,6 +114,9 @@ func loadPairFormat(path string) (pairFormat, bool, error) {
 func writePairFormat(path string, meta pairFormat) error {
 	buf := make([]byte, pairFormatFileSize)
 	copy(buf[0:4], PairFormatFileMagic)
+	if meta.packed {
+		copy(buf[0:4], PairPackedFormatMagic)
+	}
 	buf[4] = PairFormatFileVersion
 	if meta.adaptive {
 		buf[5] = 1
@@ -126,7 +139,7 @@ func pairDirHasTableFiles(pairDir string) (bool, error) {
 		if e.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(e.Name(), ".table") {
+		if strings.HasSuffix(e.Name(), ".table") || strings.HasPrefix(e.Name(), "pack") {
 			return true, nil
 		}
 	}

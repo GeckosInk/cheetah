@@ -268,7 +268,7 @@ GRAPH_EDGE_SET from=city:berlin to=country:germany type=located_in
 GRAPH_EDGE_SET from=city:berlin to=city:berlino type=alias
 
 [cheetah_data/default]> GRAPH_RECALL seeds=cat:luna,person:marco hops=2 precision=0.1 limit=8
-SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=2,visited=8,expanded=6,hydrated=15,count=6,bridges=3,truncated=0,precision=0.100,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,payload=<base64>
+SUCCESS,command=GRAPH_RECALL,seeds=2,resolved=2,visited=8,expanded=5,hydrated=11,count=6,bridges=3,truncated=0,precision=0.100,decay=0.55,cache_decay=1,decay_relations=0,decay_profile=-,payload=<base64>
 # associations decode to, in order:
 #  city:berlin      score 0.7975   novelty 0.39875  distance 1  sources 2  ← both seeds, one hop
 #  city:berlino     score 0.771994 novelty 0.385997 distance 1  sources 2  ← an alias: a hop, no distance
