@@ -6,10 +6,12 @@
 //	GRAPH_WORDS learn concept=<id> words=<a,b,…> [weight=<n>] [mode=set|add]
 //	GRAPH_WORDS learn items=<base64 JSON> [mode=set|add] [continue_on_error=0|1]
 //	GRAPH_WORDS get   word=<w> [limit=<n>] | concept=<id>
+//	GRAPH_WORDS compare text=<t> with=<base64 JSON ["…",…]>
 //	GRAPH_WORDS stats
 //
 // Una voce di items= è {"concept":"02084071-n","words":["dog",{"word":"cane",
-// "weight":2}]}. Come per ogni altra famiglia si dimentica con DEL:
+// "weight":2}]}, oppure descrive una parola sola: {"word":"the",
+// "importance":0.15,"other":3}, dove other è il peso dei sensi non insegnati. Come per ogni altra famiglia si dimentica con DEL:
 // `DEL graph_words word=<w> | concept=<id> | all=1`.
 package main
 
@@ -26,6 +28,10 @@ import (
 type graphWordLesson struct {
 	Concept string            `json:"concept"`
 	Words   []json.RawMessage `json:"words"`
+
+	Word       string   `json:"word"`
+	Other      *float64 `json:"other"`
+	Importance *float64 `json:"importance"`
 }
 
 type graphWordView struct {
@@ -42,6 +48,8 @@ func microGraphWords(db *Database, args microArgs) (microResponse, error) {
 		return db.microGraphWordsLearn(args)
 	case "get", "read":
 		return db.microGraphWordsGet(args)
+	case "compare", "similarity":
+		return db.microGraphWordsCompare(args)
 	case "stats", "status", "info":
 		return db.microGraphWordsStats()
 	case "":
@@ -57,6 +65,7 @@ func graphWordsFailure(err error) (string, bool) {
 	for _, known := range []error{
 		errGraphWordInvalid, errGraphWordConcept, errGraphWordWeight,
 		errGraphWordNoWords, errGraphWordRowFull, errGraphWordConceptMax,
+		errGraphWordImportance, errGraphWordText,
 	} {
 		if errors.Is(err, known) {
 			return err.Error(), true
@@ -156,6 +165,12 @@ func (db *Database) microGraphWordsLearn(args microArgs) (microResponse, error) 
 }
 
 func (db *Database) graphWordsLearnLesson(lesson graphWordLesson, weight float64, add bool) (int, error) {
+	if lesson.Concept == "" && lesson.Word != "" && len(lesson.Words) == 0 {
+		if lesson.Other == nil && lesson.Importance == nil {
+			return 0, errGraphWordWeight
+		}
+		return 1, db.graphWordsDescribe(lesson.Word, lesson.Other, lesson.Importance)
+	}
 	words := make([]graphWordWeight, 0, len(lesson.Words))
 	for _, raw := range lesson.Words {
 		entry, err := graphWordParseEntry(raw, weight)
@@ -198,11 +213,44 @@ func (db *Database) microGraphWordsLearnOne(args microArgs, weight float64, add 
 }
 
 func graphWordRowView(name string, row []graphWordWeight) []map[string]any {
-	out := make([]map[string]any, len(row))
+	out := make([]map[string]any, 0, len(row))
 	for i := range row {
-		out[i] = map[string]any{name: row[i].Name, "weight": math.Round(row[i].Weight*1e6) / 1e6}
+		if row[i].Name != graphWordsOther {
+			out = append(out, map[string]any{name: row[i].Name, "weight": math.Round(row[i].Weight*1e6) / 1e6})
+		}
 	}
 	return out
+}
+
+// microGraphWordsCompare: quanto un testo dice le stesse cose di altri.
+func (db *Database) microGraphWordsCompare(args microArgs) (microResponse, error) {
+	text, err := microParseBytes(args.get("text"))
+	if err != nil {
+		return microRawResponse(err.Error()), nil
+	}
+	data, err := graphDecodeMaybeBase64JSON(args.get("with", "items"))
+	if err != nil {
+		return microFail("invalid_with"), nil
+	}
+	var others []string
+	if err := json.Unmarshal(data, &others); err != nil {
+		return microFail("invalid_with"), nil
+	}
+	if len(others) == 0 || len(others) > graphWordsMaxTexts {
+		return microFailf("graph_words_texts_1_to_%d", graphWordsMaxTexts), nil
+	}
+	compared, err := db.graphWordsCompare(string(text), others)
+	if err != nil {
+		if reason, known := graphWordsFailure(err); known {
+			return microFail(reason), nil
+		}
+		return microSilent(), err
+	}
+	payload, err := recordPayloadField(compared)
+	if err != nil {
+		return microSilent(), err
+	}
+	return microOK(mfi("count", len(compared)), payload), nil
 }
 
 func (db *Database) microGraphWordsGet(args microArgs) (microResponse, error) {

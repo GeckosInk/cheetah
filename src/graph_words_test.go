@@ -115,18 +115,18 @@ func TestGraphWordsAmbiguityLowersTheAssociation(t *testing.T) {
 
 	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=fact:weight", "SUCCESS")
 	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=fact:burden", "SUCCESS")
-	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=fact:peso", "SUCCESS")
 	payload := recallSeeds(t, db, "peso", "")
 	matches := seedMatches(payload, "peso")
-	if matches["fact:peso"].Strength != 0 || math.Abs(matches["fact:burden"].Strength-strength["burden"]) > 1e-5 {
+	if math.Abs(matches["fact:weight"].Strength-strength["weight"]) > 1e-5 ||
+		math.Abs(matches["fact:burden"].Strength-strength["burden"]) > 1e-5 {
 		t.Fatalf("a match must say how much the word it followed is worth: %+v", matches)
 	}
 	order := []string{}
 	for _, association := range payload.Associations {
 		order = append(order, association.ID)
 	}
-	if fmt.Sprint(order) != "[fact:peso fact:weight fact:burden]" {
-		t.Fatalf("the word itself, then the closest meaning: got %v", order)
+	if fmt.Sprint(order) != "[fact:weight fact:burden]" {
+		t.Fatalf("the closest meaning first: got %v", order)
 	}
 	// Un peso maggiore dice quale senso è il più comune.
 	learnWords(t, db, `[{"concept":"burden-n","words":[{"word":"burden","weight":10},{"word":"peso","weight":10}]}]`)
@@ -328,5 +328,114 @@ func TestGraphWordsTravelWithAnExport(t *testing.T) {
 	}
 	if best := getWords(t, db, "word=cane").Associates; len(best) != 1 || best[0].Word != "dog" {
 		t.Fatalf("lost in the copy: %+v", best)
+	}
+}
+
+type wordsCompared struct{ Score, Covers, Covered float64 }
+
+func compareTexts(t *testing.T, db *Database, text string, others string) []wordsCompared {
+	t.Helper()
+	var reply []wordsCompared
+	decodePayloadField(t, assertCommandPrefix(t, db, "GRAPH_WORDS compare text=x"+fmt.Sprintf("%x", text)+
+		" with="+base64.StdEncoding.EncodeToString([]byte(others)), "SUCCESS,count="), &reply)
+	return reply
+}
+
+// Il peso dei sensi non insegnati deve valere quanto insegnarli uno per uno.
+func TestGraphWordsOtherSensesWeakenAnAssociation(t *testing.T) {
+	db := newRecallTestDB(t)
+	learnWords(t, db, `[{"concept":"a","words":["bank","shore"]},{"concept":"b","words":["bank"]},{"concept":"c","words":["bank"]}]`)
+	want := getWords(t, db, "word=shore").Associates[0].Strength
+	assertCommandPrefix(t, db, "DEL graph_words concept=b", "SUCCESS")
+	assertCommandPrefix(t, db, "DEL graph_words concept=c", "SUCCESS")
+	if got := getWords(t, db, "word=shore").Associates[0].Strength; got <= want {
+		t.Fatalf("without its other senses bank must be closer to shore: %v <= %v", got, want)
+	}
+	learnWords(t, db, fmt.Sprintf(`[{"word":"bank","other":%v}]`, math.Sqrt2))
+	bank := getWords(t, db, "word=bank")
+	if got := getWords(t, db, "word=shore").Associates[0].Strength; math.Abs(got-want) > 1e-5 {
+		t.Fatalf("other=√2 must weigh like two senses: %v, want %v", got, want)
+	}
+	if len(bank.Concepts) != 1 {
+		t.Fatalf("the untaught senses are not a concept: %+v", bank.Concepts)
+	}
+	learnWords(t, db, `[{"word":"bank","other":0}]`)
+	if got := getWords(t, db, "word=shore").Associates[0].Strength; got != 1 {
+		t.Fatalf("other=0 takes them back: %v", got)
+	}
+}
+
+func TestGraphWordsCompareTexts(t *testing.T) {
+	db := newRecallTestDB(t)
+	plain := compareTexts(t, db, "The river is long", `["the river is long","Il fiume è lungo","the cat is black"]`)
+	if plain[0].Score != 1 || plain[1].Score != 0 || plain[2].Score != 0.5 {
+		t.Fatalf("untaught texts share only equal words: %+v", plain)
+	}
+	learnWords(t, db, `[{"concept":"river-n","words":["river","fiume"]},{"concept":"long-a","words":["long","lungo"]},
+		{"concept":"cavy-n","words":["guinea pig","cavia"]},
+		{"word":"the","importance":0.1},{"word":"is","importance":0.1},{"word":"il","importance":0.1},{"word":"è","importance":0.1}]`)
+	taught := compareTexts(t, db, "The river is long", `["the river is long","Il fiume è lungo","the cat is black"]`)
+	if taught[0].Score != 1 || taught[1].Score < 0.9 || taught[2].Score > 0.1 {
+		t.Fatalf("a translation must beat shared grammatical words: %+v", taught)
+	}
+	// Una locuzione vale come una parola sola, nei due versi, e solo intera.
+	for _, pair := range [][2]string{{"guinea pig", `["cavia"]`}, {"cavia", `["guinea pig"]`}} {
+		if got := compareTexts(t, db, pair[0], pair[1])[0]; got.Score != 1 {
+			t.Fatalf("%v: %+v", pair, got)
+		}
+	}
+	if got := compareTexts(t, db, "cavia", `["a pig"]`)[0]; got.Score != 0 {
+		t.Fatalf("half a phrase is not the phrase: %+v", got)
+	}
+	// Una domanda corta è tutta in un testo lungo, non viceversa.
+	if got := compareTexts(t, db, "river", `["fiume valley mountain sea"]`)[0]; got.Covers != 1 || got.Covered != 0.25 {
+		t.Fatalf("coverage is directional: %+v", got)
+	}
+	forward := compareTexts(t, db, "the long guinea pig", `["cavia fiume"]`)[0]
+	backward := compareTexts(t, db, "cavia fiume", `["the long guinea pig"]`)[0]
+	if math.Abs(forward.Score-backward.Score) > 1e-6 || forward.Covers != backward.Covered {
+		t.Fatalf("the score is symmetric: %+v, %+v", forward, backward)
+	}
+	assertCommandPrefix(t, db, "DEL graph_words word=the", "SUCCESS")
+	assertCommandPrefix(t, db, "DEL graph_words word=the", "ERROR,not_found")
+}
+
+func TestGraphWordsCompareRefusesBadInput(t *testing.T) {
+	db := newRecallTestDB(t)
+	encode := func(raw string) string { return base64.StdEncoding.EncodeToString([]byte(raw)) }
+	for command, want := range map[string]string{
+		"GRAPH_WORDS compare text=river":                                                     "ERROR,invalid_with",
+		"GRAPH_WORDS compare text=river with=" + encode(`[]`):                                "ERROR,graph_words_texts_1_to_256",
+		"GRAPH_WORDS compare text=river with=" + encode(`["river","!"]`):                     "ERROR,text_requires_1_to_512_words:index=1",
+		"GRAPH_WORDS compare text=river with=" + encode(`["`+strings.Repeat("a ", 513)+`"]`): "ERROR,text_requires_1_to_512_words:index=0",
+		"GRAPH_WORDS learn items=" + encode(`[{"word":"the","importance":2}]`):               "ERROR,graph_words_learn_failed:invalid_importance",
+		"GRAPH_WORDS learn items=" + encode(`[{"word":"the","other":-1}]`):                   "ERROR,graph_words_learn_failed:invalid_weight",
+		"GRAPH_WORDS learn items=" + encode(`[{"word":"the"}]`):                              "ERROR,graph_words_learn_failed:invalid_weight",
+	} {
+		assertCommandPrefix(t, db, command, want)
+	}
+}
+
+// Una parola che un nodo contiene già cede poco alle sue sostitute vaghe e tutto
+// a una traduzione esatta: in un grafo misto "río" deve ancora trovare "river".
+func TestGraphWordsAlreadySaidByTheGraphLeanLessOnSynonyms(t *testing.T) {
+	db := newRecallTestDB(t)
+	for _, id := range []string{"river:elva", "bank:north"} {
+		assertCommandPrefix(t, db, "GRAPH_NODE_SET id="+id, "SUCCESS")
+	}
+	learnWords(t, db, `[{"concept":"river-n","words":["river","fiume"]},
+		{"concept":"edge-n","words":["shore","bank"]},{"word":"bank","other":1}]`)
+	loose := seedMatches(recallSeeds(t, db, "shore", ""), "shore")["bank:north"].Strength
+	if math.Abs(loose-math.Pow(0.5, 0.25)) > 1e-5 {
+		t.Fatalf("shore → bank: %v", loose)
+	}
+	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=shore:south", "SUCCESS")
+	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=fiume:po", "SUCCESS")
+	if got := seedMatches(recallSeeds(t, db, "shore", ""), "shore")["bank:north"].Strength; math.Abs(got-0.5) > 1e-5 {
+		t.Fatalf("shore is said by a node now, bank must weigh less: %v", got)
+	}
+	matches := seedMatches(recallSeeds(t, db, "fiume", ""), "fiume")
+	if matches["river:elva"].Match != "learned" || matches["river:elva"].Strength != 0 || matches["fiume:po"].Match != "lexical" {
+		t.Fatalf("an exact translation still counts in full: %+v", matches)
 	}
 }

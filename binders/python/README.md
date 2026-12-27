@@ -119,6 +119,9 @@ to prevent.
 - **Recall can follow synonyms and translations.** `graph.learn_words(conn, {"river-n":
   ["river", "fiume", "río"]})` teaches them, `learned_words`, `word_stats` and `forget_words`
   inspect and undo it. Teach every sense of a word: ambiguity is what weakens an association.
+  `describe_words(conn, {"the": {"importance": 0.15}, "bank": {"other": 3}})` says how much a word
+  counts and how heavy its untaught senses are; `compare_texts(conn, "the river", ["il fiume"])` scores
+  how much two texts say the same.
   `recall(..., phrases=True)` reads the seeds as the words of one text; `expand=` takes the
   server's names (`"lexical,learned"`) as well as `True`/`False`.
 - **Recall decay diagnostics are outputs, not extra client policy.** `graph.recall`

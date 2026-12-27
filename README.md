@@ -885,7 +885,7 @@ ERROR,graph_query_parse_failed:left_node_must_be_anchored_by_id
 | `GRAPH_RECALL_FETCH <job_id>` | `PENDING` while it runs, then the `GRAPH_RECALL` response; consumes the job. `JOB fetch id=<job_id>` keeps `job=` on the terminal response for correlation. |
 | `GRAPH_SIMILAR id=<id> [by=context\|lexical\|all] [limit=] [precision=]` | **"What else behaves like this?"** — nodes with the same neighbours (distributional) or the same words in their id (lexical). No edge between them is required. |
 | `GRAPH_TERM_INDEX [action=stats\|rebuild\|drop] [limit=] [cursor=]` | Maintenance of the derived `\x05gt:` lexical index that free-text seeds resolve through. Token document frequencies give rare words more weight than generic ones; a bounded trigram + edit-distance fallback repairs misspellings. It is never authoritative: exact ids and synonym edges keep working without it, and `rebuild` is resumable through `next_cursor`. |
-| `GRAPH_WORDS learn\|get\|stats …` | **What words mean the same.** Teaches concepts, groups of words in any language (`river`, `fiume`, `río`); a free-text seed then also resolves to the nodes that say another word of its concept. Unlike `synonym` edges, which join two nodes, this joins spellings. Forget with `DEL graph_words`. [Learned words](#learned-words-synonyms-and-translations). |
+| `GRAPH_WORDS learn\|get\|stats\|compare …` | **What words mean the same.** Teaches concepts, groups of words in any language (`river`, `fiume`, `río`); a free-text seed then also resolves to the nodes that say another word of its concept. Unlike `synonym` edges, which join two nodes, this joins spellings. `compare` scores how much two texts say the same. Forget with `DEL graph_words`. [Learned words](#learned-words-synonyms-and-translations). |
 | `GRAPH_CACHE stats\|config\|get\|links\|common\|put\|prune …` | **What recall learned.** A cache of *parallel, implicit tables* under `\x07gc:` holding the shortcuts and the convergences that earlier recalls paid for. It is never authoritative — erasing it changes no answer, only how long one takes. See [Association cache](#association-cache--what-recall-learned). |
 
 **In context** — the conversation has been touching Luna and Marco, and nobody has asked a question
@@ -1575,6 +1575,7 @@ node that does not exist yet (disable with `autocreate=0`).
 | `GRAPH_TERM_INDEX [action=stats\|rebuild\|drop] [limit=<n>] [cursor=<tok>]` | `entries`/`enabled` plus `weighted`, indexed `nodes`, distinct `tokens`, and `trigrams` (stats); `nodes`+`terms`+`next_cursor` (rebuild); `removed` (drop). |
 | `GRAPH_WORDS learn concept=<id> words=<a,b,…> [weight=<n>] [mode=set\|add]` / `learn items=<base64 json[]> [mode=] [continue_on_error=0\|1]` | `requested`, `applied`, `words`, `failed`, and `payload=` `[{index,error}]` when some failed. |
 | `GRAPH_WORDS get word=<w> [limit=<n>]` / `get concept=<id>` / `stats` | `payload=` `{word,concepts:[{concept,weight}],associates:[{word,strength,indexed}]}` or `{concept,words:[{word,weight}]}`; `concepts`+`words` counts (stats). `ERROR,not_found` for the unknown. |
+| `GRAPH_WORDS compare text=<t> with=<base64 json[]>` | `count`, `payload=` `[{index,score,covers,covered}]`, one per text (1 to 256 texts of 1 to 512 words). |
 | `DEL graph_words word=<w>` / `concept=<id>` / `all=1` | `deleted` (concepts for `all=1`). |
 
 ```text
@@ -1793,7 +1794,8 @@ Scoring, in one line each:
   words the text covers; words of the text the node does not have count for a tenth, because a
   sentence names several things and the node that matches one of them well should not pay for the rest.
 - **Learned words** count for their `strength`: a node that says `river` answers the seed `fiume` with
-  the score `river` would give, times how much the two words mean the same.
+  the score `river` would give, times how much the two words mean the same. If some node says `fiume`
+  too, that strength counts to the fourth power.
 - **Convergence** combines the seeds in noisy-OR (`1 − Π(1 − aᵢ)`): a node two seeds each reach at
   0.55 scores **0.7975**, above either of their own direct neighbours. `bridge=true` marks it.
 - **`distance`** is conceptual depth: crossing a synonym edge costs a hop but no distance, because an
@@ -1904,6 +1906,16 @@ GRAPH_WORDS learn items=<base64 of [{"concept":"02084071-n","words":["dog",{"wor
   does not look for pigs. A client that splits its text into one seed per word passes `phrases=1`.
 - **A lesson only adds**, and repeating it changes nothing. `mode=add` instead sums the weights, for a client
   that learns from observations. `DEL graph_words` forgets a word, a concept or everything.
+- **Senses you leave out** still matter. `{"word":"bank","other":3}` as an item says that the senses not
+  taught weigh 3 together, so `bank` stays a weak association without teaching them.
+- **Texts can be compared** with the same words. Each word looks for itself or its best stand-in in the
+  other text: `covers` is how much of the first text the second one repeats, `covered` the reverse, `score`
+  their mean. `{"word":"the","importance":0.15}` makes a grammatical word count little. Word order and
+  negation are not seen: "the dog bites the man" and "the man bites the dog" score 1.
+
+  ```text
+  GRAPH_WORDS compare text="the river" with=<base64 of ["il fiume","the bank"]>
+  ```
 - **Nothing is inferred.** Plurals and conjugations are separate words until they are taught. The words
   survive a term-index rebuild and travel with `DB_EXPORT`.
 

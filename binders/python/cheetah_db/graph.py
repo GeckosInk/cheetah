@@ -760,6 +760,39 @@ def learn_words(
         }
         for concept, words in concepts.items()
     ]
+    return _teach(conn, items, add=add, continue_on_error=continue_on_error)
+
+
+def describe_words(conn: Any, words: Mapping[str, Mapping[str, float]]) -> dict[str, Any]:
+    """Teach what concerns one word alone: ``{word: {"other": 2.5, "importance": 0.15}}``.
+
+    ``other`` is the weight of the senses it has and no taught concept covers,
+    a short way to say it is ambiguous. ``importance`` (0 to 1, default 1) is
+    how much it counts in :func:`compare_texts`: little for "the" and "of".
+    """
+    if not words:
+        return {"requested": 0, "applied": 0, "words": 0, "failed": 0, "errors": []}
+    return _teach(conn, [{"word": word, **traits} for word, traits in words.items()])
+
+
+def compare_texts(conn: Any, text: str, others: Sequence[str]) -> list[dict[str, float]]:
+    """How much ``text`` says the same as each of ``others``, in their order.
+
+    Every word looks for itself, or for a learned synonym or translation, in the
+    other text. ``score`` is the mean of ``covers`` (the share of ``text`` the
+    other one repeats) and ``covered`` (the reverse). Up to 256 texts of 512
+    words; they need not be in the graph.
+    """
+    fields = {"text": encode_argument(text), "with": encode_json_argument(list(others))}
+    response = conn.send(build_key_value_command("GRAPH_WORDS compare", fields))
+    if not response.ok:
+        raise CheetahError(f"cheetah GRAPH_WORDS compare failed: {response.reason}", response=response)
+    return response.payload()
+
+
+def _teach(
+    conn: Any, items: list[dict[str, Any]], *, add: bool = False, continue_on_error: bool = False
+) -> dict[str, Any]:
     fields = {
         "items": encode_json_argument(items),
         "mode": "add" if add else None,

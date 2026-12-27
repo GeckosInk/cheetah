@@ -263,6 +263,24 @@ function buildLearnWords(concepts, { add = false, continueOnError = null } = {})
     });
 }
 
+/**
+ * `GRAPH_WORDS learn` for words alone: `{ the: { importance: 0.15, other: 3 } }`.
+ * `other` is the weight of the senses no taught concept covers; `importance`
+ * (0 to 1) is how much the word counts in `compareTexts`.
+ */
+function buildDescribeWords(words) {
+    const items = Object.entries(words || {}).map(([word, traits]) => ({ word, ...traits }));
+    if (items.length === 0) throw new CheetahError('cheetah GRAPH_WORDS learn requires a word');
+    return buildKeyValueCommand('GRAPH_WORDS learn', { items: encodeJsonArgument(items) });
+}
+
+function buildCompareTexts(text, others) {
+    return buildKeyValueCommand('GRAPH_WORDS compare', {
+        text: encodeArgument(text),
+        with: encodeJsonArgument([...others]),
+    });
+}
+
 function wordSelector({ word = null, concept = null }) {
     if ((word === null) === (concept === null)) {
         throw new CheetahError('give exactly one of word and concept');
@@ -719,7 +737,25 @@ async function termIndex(conn, options = {}) {
  * with the senses they do not share.
  */
 async function learnWords(conn, concepts, options = {}) {
-    const response = await commandOrThrow(conn, buildLearnWords(concepts, options), 'GRAPH_WORDS learn');
+    return teach(conn, buildLearnWords(concepts, options));
+}
+
+/** Teach how ambiguous or how important single words are. */
+async function describeWords(conn, words) {
+    return teach(conn, buildDescribeWords(words));
+}
+
+/**
+ * How much `text` says the same as each of `others`: `{ score, covers, covered }`
+ * in their order. Synonyms and translations count for what they share.
+ */
+async function compareTexts(conn, text, others) {
+    const response = await commandOrThrow(conn, buildCompareTexts(text, others), 'GRAPH_WORDS compare');
+    return decodePayload(response.fields);
+}
+
+async function teach(conn, command) {
+    const response = await commandOrThrow(conn, command, 'GRAPH_WORDS learn');
     return {
         requested: numericField(response.fields, 'requested', 0),
         applied: numericField(response.fields, 'applied', 0),
@@ -844,6 +880,8 @@ module.exports = {
     buildEdgeGet,
     buildEdgeSet,
     buildEdgeSetBatch,
+    buildCompareTexts,
+    buildDescribeWords,
     buildForgetWords,
     buildLearnWords,
     buildLearnedWords,
@@ -863,6 +901,8 @@ module.exports = {
     deleteNode,
     encodeJsonArgument,
     fetchRecall,
+    compareTexts,
+    describeWords,
     forgetWords,
     getEdge,
     getNode,

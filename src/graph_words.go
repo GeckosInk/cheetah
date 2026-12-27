@@ -9,6 +9,7 @@
 //
 //	\x09gw:w/<parola>   → i concetti che la parola può voler dire, con un peso
 //	\x09gw:c/<concetto> → le parole che lo dicono, in qualunque lingua
+//	\x09gw:i/<parola>   → quanto conta in una frase, se non quanto le altre
 //
 // Quanto due parole si somigliano viene dal coseno dei loro vettori di concetti:
 // 1 quando vogliono dire esattamente le stesse cose, poco quando una parola molto
@@ -20,6 +21,10 @@
 // A differenza dell'indice lessicale questo stato NON è derivato: è stato
 // insegnato, e un rebuild non può ricostruirlo. Per questo ha un namespace suo,
 // che `GRAPH_TERM_INDEX action=drop` non tocca.
+//
+// Le stesse parole misurano quanto due testi dicono la stessa cosa
+// (graphWordsCompare): ogni parola cerca nell'altro testo se stessa o la sua
+// migliore sostituta, e quelle grammaticali contano poco.
 package main
 
 import (
@@ -33,9 +38,10 @@ import (
 )
 
 const (
-	graphWordsPrefix        = "\x09gw:"
-	graphWordsWordPrefix    = graphWordsPrefix + "w/"
-	graphWordsConceptPrefix = graphWordsPrefix + "c/"
+	graphWordsPrefix           = "\x09gw:"
+	graphWordsWordPrefix       = graphWordsPrefix + "w/"
+	graphWordsConceptPrefix    = graphWordsPrefix + "c/"
+	graphWordsImportancePrefix = graphWordsPrefix + "i/"
 
 	graphWordsRowVersion = 1
 	// Una locuzione ("guinea pig") è un termine solo fino a quattro parole.
@@ -52,6 +58,16 @@ const (
 	// Sotto questo coseno due parole si toccano solo per un senso raro.
 	graphWordsMinCosine = 0.05
 	graphWordsMaxItems  = 4096
+	// Una parola che il grafo dice già di suo ha meno bisogno delle sostitute: la
+	// loro forza vale alla quarta. Una traduzione vera porta ancora ai nodi scritti
+	// in un'altra lingua, un sinonimo vago non trascina più ogni testo lungo.
+	graphWordsSaidPower = 4
+	// Confronto fra testi: quanti in una volta, e quanto lunghi.
+	graphWordsMaxTexts      = 256
+	graphWordsMaxTextTokens = 512
+	// La voce senza nome di una riga di parola: il peso dei sensi che ha ma che
+	// non sono stati insegnati. Conta nella norma e non porta da nessuna parte.
+	graphWordsOther = ""
 )
 
 var (
@@ -61,6 +77,8 @@ var (
 	errGraphWordNoWords    = errors.New("concept_requires_words")
 	errGraphWordRowFull    = errors.New("word_has_too_many_concepts")
 	errGraphWordConceptMax = errors.New("concept_has_too_many_words")
+	errGraphWordImportance = errors.New("invalid_importance")
+	errGraphWordText       = errors.New("text_requires_1_to_512_words")
 	errGraphWordRowCorrupt = errors.New("graph_words_row_corrupt")
 )
 
@@ -298,16 +316,83 @@ func (db *Database) graphWordsForgetWord(rawWord string) (bool, error) {
 	}
 	db.graphWordsMu.Lock()
 	defer db.graphWordsMu.Unlock()
-	concepts, err := db.graphWordRow(graphWordKey(word))
-	if err != nil || len(concepts) == 0 {
+	weighted, err := db.graphDeletePairAndPayload(graphWordImportanceKey(word))
+	if err != nil {
 		return false, err
 	}
+	concepts, err := db.graphWordRow(graphWordKey(word))
+	if err != nil || len(concepts) == 0 {
+		return weighted, err
+	}
 	for _, concept := range concepts {
+		if concept.Name == graphWordsOther {
+			continue
+		}
 		if err := db.graphWordUnlinkLocked(graphWordConceptKey(concept.Name), word); err != nil {
 			return false, err
 		}
 	}
 	return true, db.graphWordWriteRow(graphWordKey(word), nil)
+}
+
+// graphWordsDescribe insegna ciò che riguarda una parola sola: quanto pesano i
+// sensi che ha e che nessun concetto insegnato copre, e quanto conta in una
+// frase. Zero sensi, o importanza uno, tornano al caso ordinario.
+func (db *Database) graphWordsDescribe(rawWord string, other, importance *float64) error {
+	word, err := graphWordNormalize(rawWord)
+	if err != nil {
+		return err
+	}
+	if other != nil && (math.IsNaN(*other) || *other < 0 || *other > math.MaxFloat32) {
+		return errGraphWordWeight
+	}
+	if importance != nil && !(*importance >= 0 && *importance <= 1) {
+		return errGraphWordImportance
+	}
+	db.graphWordsMu.Lock()
+	defer db.graphWordsMu.Unlock()
+	if other != nil {
+		row, err := db.graphWordRow(graphWordKey(word))
+		if err != nil {
+			return err
+		}
+		if *other == 0 {
+			row, _ = graphWordRowDrop(row, graphWordsOther)
+		} else {
+			row, _ = graphWordRowSet(row, graphWordsOther, *other, false)
+		}
+		if len(row) > graphWordsMaxRow {
+			return fmt.Errorf("%w:%s", errGraphWordRowFull, strings.ReplaceAll(word, " ", "_"))
+		}
+		if err := db.graphWordWriteRow(graphWordKey(word), row); err != nil {
+			return err
+		}
+	}
+	if importance == nil {
+		return nil
+	}
+	key := graphWordImportanceKey(word)
+	if *importance == 1 {
+		_, err := db.graphDeletePairAndPayload(key)
+		return err
+	}
+	return db.graphEnsurePairPayload(key,
+		binary.LittleEndian.AppendUint32([]byte{graphWordsRowVersion}, math.Float32bits(float32(*importance))))
+}
+
+func graphWordImportanceKey(word string) []byte {
+	return []byte(graphWordsImportancePrefix + graphEncodeSegment(word))
+}
+
+func (db *Database) graphWordImportance(word string) (float64, error) {
+	raw, found, err := db.getPairPayload(graphWordImportanceKey(word))
+	if err != nil || !found {
+		return 1, err
+	}
+	if len(raw) != 5 || raw[0] != graphWordsRowVersion {
+		return 0, errGraphWordRowCorrupt
+	}
+	return float64(math.Float32frombits(binary.LittleEndian.Uint32(raw[1:]))), nil
 }
 
 func (db *Database) graphWordUnlinkLocked(key []byte, name string) error {
@@ -366,6 +451,9 @@ func (db *Database) graphWordAssociates(
 	for _, concept := range concepts {
 		if len(dots) >= graphWordsMaxPeers {
 			break
+		}
+		if concept.Name == graphWordsOther {
+			continue
 		}
 		members, err := db.graphWordRow(graphWordConceptKey(concept.Name))
 		if err != nil {
@@ -466,6 +554,15 @@ func (db *Database) graphLearnedSubstitutes(tokens []string) (map[string][]graph
 		}
 		return true, nil
 	}
+	return db.graphWordSubstitutes(tokens, graphWordsMaxAssociates, usable, true)
+}
+
+func (db *Database) graphWordSubstitutes(
+	tokens []string,
+	limit int,
+	usable func(word string) (bool, error),
+	damp bool,
+) (map[string][]graphWordAssociate, error) {
 	var out map[string][]graphWordAssociate
 	covered := make([]bool, len(tokens))
 	for width := min(graphWordsMaxTokens, len(tokens)); width >= 1; width-- {
@@ -477,12 +574,23 @@ func (db *Database) graphLearnedSubstitutes(tokens []string) (map[string][]graph
 				}
 			}
 			phrase := strings.Join(tokens[start:start+width], " ")
-			associates, learned, err := db.graphWordAssociates(phrase, graphWordsMaxAssociates, usable)
+			associates, learned, err := db.graphWordAssociates(phrase, limit, usable)
 			if err != nil {
 				return nil, err
 			}
 			if !learned {
 				continue
+			}
+			if damp && len(associates) > 0 {
+				said, err := usable(phrase)
+				if err != nil {
+					return nil, err
+				}
+				if said {
+					for i := range associates {
+						associates[i].Strength = math.Pow(associates[i].Strength, graphWordsSaidPower)
+					}
+				}
 			}
 			for i := start; i < start+width; i++ {
 				covered[i] = true
@@ -493,6 +601,132 @@ func (db *Database) graphLearnedSubstitutes(tokens []string) (map[string][]graph
 					out[tokens[i]] = append(out[tokens[i]], associates...)
 				}
 			}
+		}
+	}
+	return out, nil
+}
+
+// --- confronto fra testi -----------------------------------------------------
+
+// graphWordsComparison dice quanto due testi si somigliano. Covers è la parte
+// del testo di partenza che l'altro ridice, Covered il contrario: una domanda è
+// coperta da un brano lungo che la contiene, non viceversa.
+type graphWordsComparison struct {
+	Index   int     `json:"index"`
+	Score   float64 `json:"score"`
+	Covers  float64 `json:"covers"`
+	Covered float64 `json:"covered"`
+}
+
+// graphWordsText spezza un testo in parole distinte, nell'ordine in cui arrivano.
+func graphWordsText(raw string) ([]string, error) {
+	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if len(fields) == 0 || len(fields) > graphWordsMaxTextTokens {
+		return nil, errGraphWordText
+	}
+	return fields, nil
+}
+
+// graphWordsCompare confronta un testo con altri. Ogni parola vale la sua
+// importanza per la forza della migliore corrispondente nell'altro testo: se
+// stessa, o una parola o locuzione che vuol dire lo stesso. Il punteggio è la
+// media delle due coperture. Non serve che le parole siano in un nodo: si
+// confrontano testi, non il grafo.
+func (db *Database) graphWordsCompare(text string, others []string) ([]graphWordsComparison, error) {
+	source, err := graphWordsText(text)
+	if err != nil {
+		return nil, err
+	}
+	targets := make([][]string, len(others))
+	sets := make([]map[string]bool, len(others))
+	present := make(map[string]bool)
+	for i, other := range others {
+		if targets[i], err = graphWordsText(other); err != nil {
+			return nil, fmt.Errorf("%w:index=%d", err, i)
+		}
+		sets[i] = make(map[string]bool, len(targets[i]))
+		for _, token := range targets[i] {
+			sets[i][token], present[token] = true, true
+		}
+	}
+	contains := func(set map[string]bool, phrase string) bool {
+		for _, token := range strings.Fields(phrase) {
+			if !set[token] {
+				return false
+			}
+		}
+		return true
+	}
+	// Le sostitute si cercano una volta, fra le parole di tutti i testi.
+	substitutes, err := db.graphWordSubstitutes(source, graphWordsMaxPeers, func(word string) (bool, error) {
+		return contains(present, word), nil
+	}, false)
+	if err != nil {
+		return nil, err
+	}
+	sourceSet := make(map[string]bool, len(source))
+	for _, token := range source {
+		sourceSet[token] = true
+	}
+	weights := make(map[string]float64)
+	weigh := func(token string) (float64, error) {
+		if weight, ok := weights[token]; ok {
+			return weight, nil
+		}
+		weight, err := db.graphWordImportance(token)
+		weights[token] = weight
+		return weight, err
+	}
+	out := make([]graphWordsComparison, len(others))
+	for i := range targets {
+		answered := make(map[string]float64) // parola dell'altro testo → forza
+		covers, total := 0.0, 0.0
+		for _, token := range source {
+			weight, err := weigh(token)
+			if err != nil {
+				return nil, err
+			}
+			best := 0.0
+			for _, peer := range substitutes[token] {
+				if contains(sets[i], peer.Word) {
+					best = max(best, peer.Strength)
+					for _, part := range strings.Fields(peer.Word) {
+						answered[part] = max(answered[part], peer.Strength)
+					}
+				}
+			}
+			if sets[i][token] {
+				best = 1
+			}
+			covers += weight * best
+			total += weight
+		}
+		if total > 0 {
+			covers /= total
+		}
+		covered, total := 0.0, 0.0
+		for _, token := range targets[i] {
+			weight, err := weigh(token)
+			if err != nil {
+				return nil, err
+			}
+			best := answered[token]
+			if sourceSet[token] {
+				best = 1
+			}
+			covered += weight * best
+			total += weight
+		}
+		if total > 0 {
+			covered /= total
+		}
+		out[i] = graphWordsComparison{
+			Index:   i,
+			Score:   graphRoundConfidence((covers + covered) / 2),
+			Covers:  graphRoundConfidence(covers),
+			Covered: graphRoundConfidence(covered),
 		}
 	}
 	return out, nil

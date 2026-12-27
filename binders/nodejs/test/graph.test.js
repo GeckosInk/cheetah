@@ -156,6 +156,10 @@ test('learned words travel as one JSON token and forgetting needs a selector', a
     assert.equal(graph.buildForgetWords({ everything: true }), 'DEL graph_words all=1');
     assert.throws(() => graph.buildForgetWords({}), /exactly one/);
     assert.throws(() => graph.buildLearnWords({}), /requires a concept/);
+    const items = (command, field) => JSON.parse(Buffer.from(command.match(new RegExp(`${field}=(\\S+)`))[1], 'base64'));
+    assert.deepEqual(items(graph.buildDescribeWords({ the: { importance: 0.15 } }), 'items'), [{ word: 'the', importance: 0.15 }]);
+    assert.throws(() => graph.buildDescribeWords({}), /requires a word/);
+    assert.deepEqual(items(graph.buildCompareTexts('the river', ['il fiume', 'è lungo']), 'with'), ['il fiume', 'è lungo']);
     assert.equal(graph.buildRecall({ seeds: ['a', 'b'], phrases: true }), 'GRAPH_RECALL seeds=a,b phrases=1');
 
     const conn = fakeConn(() => 'ERROR,not_found');

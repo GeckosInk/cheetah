@@ -1646,7 +1646,7 @@ func commandSkipsWriteGate(command, args string) bool {
 		}
 	case "GRAPH_WORDS":
 		switch target, _ := cutMicroTarget(args); target {
-		case "get", "read", "stats", "status", "info":
+		case "get", "read", "compare", "similarity", "stats", "status", "info":
 			return true
 		}
 	case "GRAPH_CACHE":
