@@ -1,0 +1,499 @@
+// graph_words.go
+//
+// Le parole imparate: "cane", "dog" e "perro" sono tre grafie dello stesso
+// concetto, e chi cerca con una deve ritrovare i nodi indicizzati sotto le
+// altre. L'indice lessicale (graph_term_index.go) sa solo confrontare lettere, e
+// gli archi `synonym` legano due nodi, non due parole: qui si impara il legame
+// che manca, parola ↔ concetto, e GRAPH_RECALL lo attraversa mentre risolve i
+// semi.
+//
+//	\x09gw:w/<parola>   → i concetti che la parola può voler dire, con un peso
+//	\x09gw:c/<concetto> → le parole che lo dicono, in qualunque lingua
+//
+// Quanto due parole si somigliano viene dal coseno dei loro vettori di concetti:
+// 1 quando vogliono dire esattamente le stesse cose, poco quando una parola molto
+// ambigua ne condivide una sola. L'ambiguità si paga quindi da sé, senza sapere
+// di che lingua si tratta. La forza è la radice del coseno: una sola accezione in
+// comune fra due parole ambigue resta un indizio debole, non un indizio perso
+// sotto il rumore di chi ordina i risultati.
+//
+// A differenza dell'indice lessicale questo stato NON è derivato: è stato
+// insegnato, e un rebuild non può ricostruirlo. Per questo ha un namespace suo,
+// che `GRAPH_TERM_INDEX action=drop` non tocca.
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"unicode"
+)
+
+const (
+	graphWordsPrefix        = "\x09gw:"
+	graphWordsWordPrefix    = graphWordsPrefix + "w/"
+	graphWordsConceptPrefix = graphWordsPrefix + "c/"
+
+	graphWordsRowVersion = 1
+	// Una locuzione ("guinea pig") è un termine solo fino a quattro parole.
+	graphWordsMaxTokens    = 4
+	graphWordsMaxWordBytes = 128
+	graphWordsMaxConceptID = 256
+	// Tetti delle righe: una parola con più sensi, o un concetto con più
+	// parole, viene rifiutata invece di perdere in silenzio le più deboli.
+	graphWordsMaxRow = 256
+	// Quante parole diverse può valutare la risoluzione di una parola sola.
+	graphWordsMaxPeers = 512
+	// Quante, fra quelle presenti nell'indice, diventano davvero semi.
+	graphWordsMaxAssociates = 16
+	// Sotto questo coseno due parole si toccano solo per un senso raro.
+	graphWordsMinCosine = 0.05
+	graphWordsMaxItems  = 4096
+)
+
+var (
+	errGraphWordInvalid    = errors.New("invalid_word")
+	errGraphWordConcept    = errors.New("invalid_concept")
+	errGraphWordWeight     = errors.New("invalid_weight")
+	errGraphWordNoWords    = errors.New("concept_requires_words")
+	errGraphWordRowFull    = errors.New("word_has_too_many_concepts")
+	errGraphWordConceptMax = errors.New("concept_has_too_many_words")
+	errGraphWordRowCorrupt = errors.New("graph_words_row_corrupt")
+)
+
+// graphWordWeight è una voce di riga: un concetto con il peso che ha per la
+// parola, oppure una parola con il peso che ha nel concetto.
+type graphWordWeight struct {
+	Name   string
+	Weight float64
+}
+
+// graphWordAssociate è una parola che ne può sostituire un'altra.
+type graphWordAssociate struct {
+	Word     string
+	Strength float64
+}
+
+// graphWordNormalize riduce una parola o locuzione alla forma che l'indice
+// lessicale conosce: minuscole, solo lettere e cifre, uno spazio fra i pezzi.
+func graphWordNormalize(raw string) (string, error) {
+	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if len(fields) == 0 || len(fields) > graphWordsMaxTokens {
+		return "", errGraphWordInvalid
+	}
+	word := strings.Join(fields, " ")
+	if len(word) > graphWordsMaxWordBytes {
+		return "", errGraphWordInvalid
+	}
+	return word, nil
+}
+
+func graphWordConceptID(raw string) (string, error) {
+	id := graphNormalizeID(raw)
+	if id == "" || len(id) > graphWordsMaxConceptID {
+		return "", errGraphWordConcept
+	}
+	return id, nil
+}
+
+func graphWordKey(word string) []byte {
+	return []byte(graphWordsWordPrefix + graphEncodeSegment(word))
+}
+
+func graphWordConceptKey(concept string) []byte {
+	return []byte(graphWordsConceptPrefix + graphEncodeSegment(concept))
+}
+
+// --- codec -------------------------------------------------------------------
+
+func encodeGraphWordRow(row []graphWordWeight) []byte {
+	size := 1 + binary.MaxVarintLen64
+	for i := range row {
+		size += len(row[i].Name) + binary.MaxVarintLen64 + 4
+	}
+	out := make([]byte, 0, size)
+	out = append(out, graphWordsRowVersion)
+	out = binary.AppendUvarint(out, uint64(len(row)))
+	for i := range row {
+		out = binary.AppendUvarint(out, uint64(len(row[i].Name)))
+		out = append(out, row[i].Name...)
+		out = binary.LittleEndian.AppendUint32(out, math.Float32bits(float32(row[i].Weight)))
+	}
+	return out
+}
+
+func decodeGraphWordRow(raw []byte) ([]graphWordWeight, error) {
+	if len(raw) < 2 || raw[0] != graphWordsRowVersion {
+		return nil, errGraphWordRowCorrupt
+	}
+	rest := raw[1:]
+	count, n := binary.Uvarint(rest)
+	if n <= 0 || count > graphWordsMaxRow {
+		return nil, errGraphWordRowCorrupt
+	}
+	rest = rest[n:]
+	row := make([]graphWordWeight, 0, count)
+	for i := uint64(0); i < count; i++ {
+		length, n := binary.Uvarint(rest)
+		if n <= 0 || length > uint64(len(rest)-n) || uint64(len(rest)-n)-length < 4 {
+			return nil, errGraphWordRowCorrupt
+		}
+		rest = rest[n:]
+		weight := math.Float32frombits(binary.LittleEndian.Uint32(rest[length:]))
+		row = append(row, graphWordWeight{Name: string(rest[:length]), Weight: float64(weight)})
+		rest = rest[length+4:]
+	}
+	if len(rest) != 0 {
+		return nil, errGraphWordRowCorrupt
+	}
+	return row, nil
+}
+
+func (db *Database) graphWordRow(key []byte) ([]graphWordWeight, error) {
+	payload, found, err := db.getPairPayload(key)
+	if err != nil || !found {
+		return nil, err
+	}
+	return decodeGraphWordRow(payload)
+}
+
+// graphWordWriteRow passa dal punto unico delle scritture del grafo, così una
+// convergenza memorizzata prima della lezione risulta vecchia. Una riga vuota si
+// cancella, una uguale non si riscrive.
+func (db *Database) graphWordWriteRow(key []byte, row []graphWordWeight) error {
+	if len(row) == 0 {
+		_, err := db.graphDeletePairAndPayload(key)
+		return err
+	}
+	sort.Slice(row, func(i, j int) bool {
+		if row[i].Weight != row[j].Weight {
+			return row[i].Weight > row[j].Weight
+		}
+		return row[i].Name < row[j].Name
+	})
+	return db.graphEnsurePairPayload(key, encodeGraphWordRow(row))
+}
+
+func graphWordRowSet(row []graphWordWeight, name string, weight float64, add bool) ([]graphWordWeight, float64) {
+	for i := range row {
+		if row[i].Name == name {
+			if add {
+				weight += row[i].Weight
+			}
+			row[i].Weight = weight
+			return row, weight
+		}
+	}
+	return append(row, graphWordWeight{Name: name, Weight: weight}), weight
+}
+
+func graphWordRowDrop(row []graphWordWeight, name string) ([]graphWordWeight, bool) {
+	for i := range row {
+		if row[i].Name == name {
+			return append(row[:i], row[i+1:]...), true
+		}
+	}
+	return row, false
+}
+
+// --- lezioni -----------------------------------------------------------------
+
+// graphWordsLearn insegna che le parole date dicono tutte `concept`. Le parole
+// già note al concetto e assenti dalla lezione restano: si impara per aggiunta.
+// Con add=false ripetere la lezione non cambia niente; con add=true ogni
+// ripetizione è un'osservazione in più e il peso cresce.
+func (db *Database) graphWordsLearn(rawConcept string, words []graphWordWeight, add bool) (int, error) {
+	concept, err := graphWordConceptID(rawConcept)
+	if err != nil {
+		return 0, err
+	}
+	lesson := make([]graphWordWeight, 0, len(words))
+	for _, entry := range words {
+		word, err := graphWordNormalize(entry.Name)
+		if err != nil {
+			return 0, err
+		}
+		if math.IsNaN(entry.Weight) || entry.Weight <= 0 || entry.Weight > math.MaxFloat32 {
+			return 0, errGraphWordWeight
+		}
+		// Due grafie che si normalizzano uguali sono la stessa parola: vale la
+		// più pesante, non la somma.
+		duplicate := false
+		for i := range lesson {
+			if lesson[i].Name == word {
+				lesson[i].Weight = max(lesson[i].Weight, entry.Weight)
+				duplicate = true
+			}
+		}
+		if !duplicate {
+			lesson = append(lesson, graphWordWeight{Name: word, Weight: entry.Weight})
+		}
+	}
+	if len(lesson) == 0 {
+		return 0, errGraphWordNoWords
+	}
+
+	db.graphWordsMu.Lock()
+	defer db.graphWordsMu.Unlock()
+	members, err := db.graphWordRow(graphWordConceptKey(concept))
+	if err != nil {
+		return 0, err
+	}
+	// Prima si controllano tutti i tetti, poi si scrive: una lezione rifiutata
+	// non lascia metà delle parole.
+	rows := make([][]graphWordWeight, len(lesson))
+	for i, entry := range lesson {
+		row, err := db.graphWordRow(graphWordKey(entry.Name))
+		if err != nil {
+			return 0, err
+		}
+		var weight float64
+		rows[i], weight = graphWordRowSet(row, concept, entry.Weight, add)
+		if len(rows[i]) > graphWordsMaxRow {
+			return 0, fmt.Errorf("%w:%s", errGraphWordRowFull, strings.ReplaceAll(entry.Name, " ", "_"))
+		}
+		members, _ = graphWordRowSet(members, entry.Name, weight, false)
+	}
+	if len(members) > graphWordsMaxRow {
+		return 0, errGraphWordConceptMax
+	}
+	// La riga del concetto va per ultima: è quella che fa scoprire i legami, e
+	// un'interruzione prima lascia una lezione non ancora imparata, non storta.
+	for i, entry := range lesson {
+		if err := db.graphWordWriteRow(graphWordKey(entry.Name), rows[i]); err != nil {
+			return 0, err
+		}
+	}
+	return len(lesson), db.graphWordWriteRow(graphWordConceptKey(concept), members)
+}
+
+func (db *Database) graphWordsForgetConcept(rawConcept string) (bool, error) {
+	concept, err := graphWordConceptID(rawConcept)
+	if err != nil {
+		return false, err
+	}
+	db.graphWordsMu.Lock()
+	defer db.graphWordsMu.Unlock()
+	members, err := db.graphWordRow(graphWordConceptKey(concept))
+	if err != nil || len(members) == 0 {
+		return false, err
+	}
+	for _, member := range members {
+		if err := db.graphWordUnlinkLocked(graphWordKey(member.Name), concept); err != nil {
+			return false, err
+		}
+	}
+	return true, db.graphWordWriteRow(graphWordConceptKey(concept), nil)
+}
+
+func (db *Database) graphWordsForgetWord(rawWord string) (bool, error) {
+	word, err := graphWordNormalize(rawWord)
+	if err != nil {
+		return false, err
+	}
+	db.graphWordsMu.Lock()
+	defer db.graphWordsMu.Unlock()
+	concepts, err := db.graphWordRow(graphWordKey(word))
+	if err != nil || len(concepts) == 0 {
+		return false, err
+	}
+	for _, concept := range concepts {
+		if err := db.graphWordUnlinkLocked(graphWordConceptKey(concept.Name), word); err != nil {
+			return false, err
+		}
+	}
+	return true, db.graphWordWriteRow(graphWordKey(word), nil)
+}
+
+func (db *Database) graphWordUnlinkLocked(key []byte, name string) error {
+	row, err := db.graphWordRow(key)
+	if err != nil {
+		return err
+	}
+	row, dropped := graphWordRowDrop(row, name)
+	if !dropped {
+		return nil
+	}
+	return db.graphWordWriteRow(key, row)
+}
+
+func (db *Database) graphWordsForgetAll() (int, error) {
+	db.graphWordsMu.Lock()
+	defer db.graphWordsMu.Unlock()
+	concepts, err := db.PairSummaryWithOptions([]byte(graphWordsConceptPrefix), 0, 0, true)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := db.PairPurge([]byte(graphWordsPrefix), 0); err != nil {
+		return 0, err
+	}
+	// La purga non passa dalle scritture del grafo: l'epoca va avanzata a mano.
+	db.graphCacheBumpEpoch()
+	return int(concepts.TerminalCount), nil
+}
+
+// --- somiglianza -------------------------------------------------------------
+
+func graphWordNorm(row []graphWordWeight) float64 {
+	sum := 0.0
+	for i := range row {
+		sum += row[i].Weight * row[i].Weight
+	}
+	return math.Sqrt(sum)
+}
+
+// graphWordAssociates elenca le parole che possono stare al posto di `word`, la
+// più simile per prima. `usable` scarta quelle che non servono a chi chiede
+// (una parola che nessun nodo contiene non è un seme) prima di pagarne la riga.
+func (db *Database) graphWordAssociates(
+	word string,
+	limit int,
+	usable func(word string) (bool, error),
+) (associates []graphWordAssociate, learned bool, err error) {
+	concepts, err := db.graphWordRow(graphWordKey(word))
+	if err != nil || len(concepts) == 0 {
+		return nil, false, err
+	}
+	norm := graphWordNorm(concepts)
+	// Le righe sono ordinate per peso: se le parole da confrontare sono troppe,
+	// a restare fuori sono i sensi più rari.
+	dots := make(map[string]float64)
+	for _, concept := range concepts {
+		if len(dots) >= graphWordsMaxPeers {
+			break
+		}
+		members, err := db.graphWordRow(graphWordConceptKey(concept.Name))
+		if err != nil {
+			return nil, true, err
+		}
+		for _, member := range members {
+			if member.Name != word {
+				dots[member.Name] += concept.Weight * member.Weight
+			}
+		}
+	}
+	for peer, dot := range dots {
+		if usable != nil {
+			ok, err := usable(peer)
+			if err != nil {
+				return nil, true, err
+			}
+			if !ok {
+				continue
+			}
+		}
+		row, err := db.graphWordRow(graphWordKey(peer))
+		if err != nil {
+			return nil, true, err
+		}
+		peerNorm := graphWordNorm(row)
+		if peerNorm == 0 {
+			continue
+		}
+		cosine := graphRecallClamp01(dot / (norm * peerNorm))
+		if cosine < graphWordsMinCosine {
+			continue
+		}
+		associates = append(associates, graphWordAssociate{Word: peer, Strength: math.Sqrt(cosine)})
+	}
+	sort.Slice(associates, func(i, j int) bool {
+		if associates[i].Strength != associates[j].Strength {
+			return associates[i].Strength > associates[j].Strength
+		}
+		return associates[i].Word < associates[j].Word
+	})
+	if limit > 0 && len(associates) > limit {
+		associates = associates[:limit]
+	}
+	return associates, true, nil
+}
+
+// graphWordNodes elenca i nodi che contengono tutte le parole di una locuzione.
+func (db *Database) graphWordNodes(word string) ([]string, error) {
+	tokens := strings.Fields(word)
+	var nodes []string
+	for i, token := range tokens {
+		ids, err := db.graphTermCandidates(token, graphTermCandidateLimit)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			nodes = ids
+		} else {
+			present := make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				present[id] = struct{}{}
+			}
+			kept := nodes[:0]
+			for _, id := range nodes {
+				if _, ok := present[id]; ok {
+					kept = append(kept, id)
+				}
+			}
+			nodes = kept
+		}
+		if len(nodes) == 0 {
+			return nil, nil
+		}
+	}
+	return nodes, nil
+}
+
+// graphLearnedSubstitutes legge una sequenza di parole e dice, per ognuna, quali
+// altre la possono sostituire. Una locuzione imparata vince sulle parole che la
+// compongono: in "guinea pig" non si cerca il maiale.
+func (db *Database) graphLearnedSubstitutes(tokens []string) (map[string][]graphWordAssociate, error) {
+	indexed := make(map[string]bool)
+	usable := func(word string) (bool, error) {
+		for _, token := range strings.Fields(word) {
+			known, seen := indexed[token]
+			if !seen {
+				ids, err := db.graphTermCandidates(token, 1)
+				if err != nil {
+					return false, err
+				}
+				known = len(ids) != 0
+				indexed[token] = known
+			}
+			if !known {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	var out map[string][]graphWordAssociate
+	covered := make([]bool, len(tokens))
+	for width := min(graphWordsMaxTokens, len(tokens)); width >= 1; width-- {
+	next:
+		for start := 0; start+width <= len(tokens); start++ {
+			for i := start; i < start+width; i++ {
+				if covered[i] {
+					continue next
+				}
+			}
+			phrase := strings.Join(tokens[start:start+width], " ")
+			associates, learned, err := db.graphWordAssociates(phrase, graphWordsMaxAssociates, usable)
+			if err != nil {
+				return nil, err
+			}
+			if !learned {
+				continue
+			}
+			for i := start; i < start+width; i++ {
+				covered[i] = true
+				if len(associates) > 0 {
+					if out == nil {
+						out = make(map[string][]graphWordAssociate)
+					}
+					out[tokens[i]] = append(out[tokens[i]], associates...)
+				}
+			}
+		}
+	}
+	return out, nil
+}

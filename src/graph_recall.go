@@ -489,6 +489,9 @@ type graphRecallExpansion struct {
 	Exact   bool
 	Lexical bool
 	Synonym bool
+	// Learned: le parole che GRAPH_WORDS ha insegnato a riconoscere come una
+	// sola (graph_words.go). Finché non si insegna niente non cambia niente.
+	Learned bool
 }
 
 type graphRecallOptions struct {
@@ -512,6 +515,9 @@ type graphRecallOptions struct {
 	References     bool
 	ReferenceLimit int
 	Expand         graphRecallExpansion
+	// Phrases legge i semi come parole consecutive di un testo solo, così una
+	// locuzione imparata si riconosce anche se il chiamante l'ha spezzata.
+	Phrases bool
 	// Cache dice quanto ci si fida della cache delle associazioni
 	// (graph_cache.go): `off` la ignora, `on` la alimenta e ne inietta le
 	// scorciatoie, `serve` accetta anche di rispondere direttamente con una
@@ -573,7 +579,7 @@ func graphParseRecallSeeds(raw string) ([]string, error) {
 func graphParseRecallExpansion(raw string) (graphRecallExpansion, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(raw))
 	if trimmed == "" || trimmed == "all" || trimmed == "*" {
-		return graphRecallExpansion{Exact: true, Lexical: true, Synonym: true}, nil
+		return graphRecallExpansion{Exact: true, Lexical: true, Synonym: true, Learned: true}, nil
 	}
 	if trimmed == "none" || trimmed == graphClearToken {
 		return graphRecallExpansion{Exact: true}, nil
@@ -589,6 +595,8 @@ func graphParseRecallExpansion(raw string) (graphRecallExpansion, error) {
 			expansion.Lexical = true
 		case "synonym", "synonyms", "alias", "aliases":
 			expansion.Synonym = true
+		case "learned", "concept", "concepts":
+			expansion.Learned = true
 		default:
 			return expansion, fmt.Errorf("unknown_expand:%s", part)
 		}
@@ -721,6 +729,7 @@ func graphParseRecallOptions(params map[string]string) (graphRecallOptions, stri
 	}
 	opts.IncludeSeeds = parseBoolFlag(params["include_seeds"])
 	opts.References = parseBoolFlag(params["references"])
+	opts.Phrases = parseBoolFlag(params["phrases"])
 	if raw := strings.TrimSpace(params["reference_limit"]); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 {
@@ -922,6 +931,12 @@ type graphRecallSeedMatch struct {
 	ID    string  `json:"id"`
 	Score float64 `json:"score"`
 	Match string  `json:"match"`
+	// Word è la parola imparata che ha portato qui, quando match è "learned".
+	Word string `json:"word,omitempty"`
+	// Strength è quanto le parole trovate valgono quelle chieste, senza la
+	// forma dell'id che Score considera: la somiglianza di una parola imparata
+	// o di una grafia corretta. Assente quando sono proprio le parole chieste.
+	Strength float64 `json:"strength,omitempty"`
 }
 
 type graphRecallSeedResolution struct {
@@ -933,13 +948,34 @@ type graphRecallLexicalEvidence struct {
 	Weight       float64
 	IndexedToken string
 	Fuzzy        bool
+	// Strength è quanto la parola trovata vale quella chiesta: 1 se è la
+	// stessa, la somiglianza imparata altrimenti.
+	Strength float64
+	Learned  bool
 }
 
 func (db *Database) graphResolveRecallSeeds(opts *graphRecallOptions) ([]graphRecallSeedResolution, []string, error) {
 	resolutions := make([]graphRecallSeedResolution, 0, len(opts.Seeds))
 	unresolved := make([]string, 0)
+	var learned map[string][]graphWordAssociate
+	if opts.Phrases && opts.Expand.Learned {
+		var tokens []string
+		for _, term := range opts.Seeds {
+			tokens = append(tokens, graphRecallTokens(term)...)
+		}
+		var err error
+		if learned, err = db.graphLearnedSubstitutes(tokens); err != nil {
+			return nil, nil, err
+		}
+	}
 	for _, term := range opts.Seeds {
-		matches, err := db.graphResolveRecallTerm(term, opts)
+		if !opts.Phrases && opts.Expand.Learned {
+			var err error
+			if learned, err = db.graphLearnedSubstitutes(graphRecallTokens(term)); err != nil {
+				return nil, nil, err
+			}
+		}
+		matches, err := db.graphResolveRecallTerm(term, opts, learned)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -953,11 +989,16 @@ func (db *Database) graphResolveRecallSeeds(opts *graphRecallOptions) ([]graphRe
 }
 
 // graphResolveRecallTerm traduce un termine libero in nodi: prima l'id esatto,
-// poi le parole condivise via indice lessicale, poi i sinonimi dichiarati sul
-// grafo. Ogni via porta il proprio punteggio, che diventa l'attivazione iniziale.
-func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions) ([]graphRecallSeedMatch, error) {
+// poi le parole condivise via indice lessicale — le sue e quelle che `learned`
+// dice equivalenti —, poi i sinonimi dichiarati sul grafo. Ogni via porta il
+// proprio punteggio, che diventa l'attivazione iniziale.
+func (db *Database) graphResolveRecallTerm(
+	term string,
+	opts *graphRecallOptions,
+	learned map[string][]graphWordAssociate,
+) ([]graphRecallSeedMatch, error) {
 	best := make(map[string]graphRecallSeedMatch)
-	record := func(id string, score float64, match string) {
+	record := func(id string, score float64, match string, word string, strength float64) {
 		id = graphNormalizeID(id)
 		if id == "" || score <= 0 {
 			return
@@ -965,16 +1006,20 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 		if existing, ok := best[id]; ok && existing.Score >= score {
 			return
 		}
-		best[id] = graphRecallSeedMatch{ID: id, Score: graphRoundConfidence(score), Match: match}
+		found := graphRecallSeedMatch{ID: id, Score: graphRoundConfidence(score), Match: match, Word: word}
+		if strength < 1 {
+			found.Strength = graphRoundConfidence(strength)
+		}
+		best[id] = found
 	}
 
 	if _, found, err := db.graphGetNode(graphNormalizeID(term)); err != nil {
 		return nil, err
 	} else if found {
-		record(term, 1, "exact")
+		record(term, 1, "exact", "", 1)
 	}
 
-	if opts.Expand.Lexical {
+	if opts.Expand.Lexical || len(learned) > 0 {
 		termTokens := graphRecallTokens(term)
 		weighted, documents, err := db.graphTermMetadataReady()
 		if err != nil {
@@ -982,8 +1027,8 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 		}
 		queryWeights := make(map[string]float64, len(termTokens))
 		candidates := make(map[string]map[string]graphRecallLexicalEvidence)
-		addEvidence := func(id string, queryToken string, indexedToken string, weight float64, fuzzy bool) {
-			if weight <= 0 {
+		addEvidence := func(id string, queryToken string, found graphRecallLexicalEvidence) {
+			if found.Weight <= 0 || found.Strength <= 0 {
 				return
 			}
 			byQuery := candidates[id]
@@ -991,14 +1036,10 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 				byQuery = make(map[string]graphRecallLexicalEvidence)
 				candidates[id] = byQuery
 			}
-			if previous, ok := byQuery[queryToken]; ok && previous.Weight >= weight {
+			if previous, ok := byQuery[queryToken]; ok && previous.Weight*previous.Strength >= found.Weight*found.Strength {
 				return
 			}
-			byQuery[queryToken] = graphRecallLexicalEvidence{
-				Weight:       weight,
-				IndexedToken: indexedToken,
-				Fuzzy:        fuzzy,
-			}
+			byQuery[queryToken] = found
 		}
 		for _, token := range termTokens {
 			frequency := uint64(0)
@@ -1017,14 +1058,34 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 			if frequency > 0 && frequency < uint64(scanLimit) {
 				scanLimit = int(frequency)
 			}
-			ids, err := db.graphTermCandidates(token, scanLimit)
-			if err != nil {
-				return nil, err
+			found := false
+			if opts.Expand.Lexical {
+				ids, err := db.graphTermCandidates(token, scanLimit)
+				if err != nil {
+					return nil, err
+				}
+				for _, id := range ids {
+					addEvidence(id, token, graphRecallLexicalEvidence{Weight: queryWeight, IndexedToken: token, Strength: 1})
+				}
+				found = len(ids) != 0
 			}
-			for _, id := range ids {
-				addEvidence(id, token, token, queryWeight, false)
+			for _, associate := range learned[token] {
+				ids, err := db.graphWordNodes(associate.Word)
+				if err != nil {
+					return nil, err
+				}
+				for _, id := range ids {
+					addEvidence(id, token, graphRecallLexicalEvidence{
+						Weight:       queryWeight,
+						IndexedToken: associate.Word,
+						Strength:     associate.Strength,
+						Learned:      true,
+					})
+				}
+				found = found || len(ids) != 0
 			}
-			if len(ids) != 0 || !weighted {
+			// Una parola che si sa tradurre non è un errore di battitura.
+			if found || !weighted || !opts.Expand.Lexical {
 				continue
 			}
 			approximate, err := db.graphTermApproximateTokens(token, graphTermFuzzyTokenLimit)
@@ -1049,7 +1110,12 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 					indexedWeight = queryWeight
 				}
 				for _, id := range ids {
-					addEvidence(id, token, match.Token, indexedWeight*match.Similarity, true)
+					addEvidence(id, token, graphRecallLexicalEvidence{
+						Weight:       indexedWeight * match.Similarity,
+						IndexedToken: match.Token,
+						Fuzzy:        true,
+						Strength:     1,
+					})
 				}
 				remaining -= len(ids)
 			}
@@ -1064,10 +1130,25 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 		}
 		for id, evidence := range candidates {
 			matchedTokens := make(map[string]struct{}, len(evidence))
-			evidenceWeight := 0.0
-			anyExact, anyFuzzy := false, false
-			for _, item := range evidence {
+			evidenceWeight, evidenceStrength, askedWeight := 0.0, 0.0, 0.0
+			anyExact, anyFuzzy, learnedWord, learnedStrength := false, false, "", 0.0
+			for _, token := range termTokens {
+				item, ok := evidence[token]
+				if !ok {
+					continue
+				}
 				evidenceWeight += item.Weight
+				evidenceStrength += item.Weight * item.Strength
+				askedWeight += queryWeights[token]
+				if item.Learned {
+					for _, part := range strings.Fields(item.IndexedToken) {
+						matchedTokens[part] = struct{}{}
+					}
+					if item.Strength > learnedStrength {
+						learnedWord, learnedStrength = item.IndexedToken, item.Strength
+					}
+					continue
+				}
 				matchedTokens[item.IndexedToken] = struct{}{}
 				if item.Fuzzy {
 					anyFuzzy = true
@@ -1093,15 +1174,24 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 			if denominator > 0 {
 				score = graphRecallClamp01(evidenceWeight / denominator)
 			}
+			// Quanto del testo si è ritrovato, per quanto le parole trovate
+			// valgono quelle chieste. Senza parole imparate il fattore è 1.
+			if learnedWord != "" {
+				score *= evidenceStrength / evidenceWeight
+			}
 			if score < opts.Precision || score <= 0 {
 				continue
 			}
 			// Un match lessicale non è mai buono quanto l'id esatto.
-			matchKind := "lexical"
-			if anyFuzzy && !anyExact {
+			matchKind, word := "lexical", ""
+			switch {
+			case anyExact:
+			case learnedWord != "":
+				matchKind, word = "learned", learnedWord
+			case anyFuzzy:
 				matchKind = "fuzzy"
 			}
-			record(id, score*0.99, matchKind)
+			record(id, score*0.99, matchKind, word, evidenceStrength/askedWeight)
 		}
 	}
 
@@ -1116,7 +1206,8 @@ func (db *Database) graphResolveRecallTerm(term string, opts *graphRecallOptions
 				return nil, err
 			}
 			for _, synonym := range synonyms {
-				record(synonym.ID, origin.Score*synonym.Score*graphRecallSynonymDecay, "synonym")
+				strength := synonym.Score * graphRecallSynonymDecay
+				record(synonym.ID, origin.Score*strength, "synonym", "", strength)
 			}
 		}
 	}

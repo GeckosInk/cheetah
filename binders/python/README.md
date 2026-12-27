@@ -116,6 +116,11 @@ to prevent.
   truncated. Free-text `GRAPH_RECALL` seeds travel as `base64:<…>`.
   `GRAPH_RECALL` also caps seeds at 32 per call; `graph.recall_batched` batches
   above that and merges with the same noisy-OR the server uses within a batch.
+- **Recall can follow synonyms and translations.** `graph.learn_words(conn, {"river-n":
+  ["river", "fiume", "río"]})` teaches them, `learned_words`, `word_stats` and `forget_words`
+  inspect and undo it. Teach every sense of a word: ambiguity is what weakens an association.
+  `recall(..., phrases=True)` reads the seeds as the words of one text; `expand=` takes the
+  server's names (`"lexical,learned"`) as well as `True`/`False`.
 - **Recall decay diagnostics are outputs, not extra client policy.** `graph.recall`
   returns `decay`, `cache_decay`, `decay_relations`, and `decay_profile`; teach
   relation-specific decay through `predict` with table `graph_recall_decay` and

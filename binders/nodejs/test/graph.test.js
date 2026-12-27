@@ -143,6 +143,26 @@ test('buildRecall rejects an empty seed set rather than sending seeds=', () => {
     assert.throws(() => graph.buildRecall({ seeds: ['', '  '] }), /at least one seed/);
 });
 
+test('learned words travel as one JSON token and forgetting needs a selector', async () => {
+    const line = graph.buildLearnWords({ dog: ['dog', 'cane'], pig: { 'guinea pig': 2 } }, { add: true });
+    assert.equal(line.split(' ').length, 4);
+    assert.ok(line.startsWith('GRAPH_WORDS learn items=') && line.endsWith(' mode=add'));
+    assert.deepEqual(decodeField(line, 'items'), [
+        { concept: 'dog', words: ['dog', 'cane'] },
+        { concept: 'pig', words: [{ word: 'guinea pig', weight: 2 }] },
+    ]);
+    assert.equal(graph.buildLearnedWords({ word: 'guinea pig' }), 'GRAPH_WORDS get word=x6775696e656120706967');
+    assert.equal(graph.buildForgetWords({ concept: 'dog' }), 'DEL graph_words concept=dog');
+    assert.equal(graph.buildForgetWords({ everything: true }), 'DEL graph_words all=1');
+    assert.throws(() => graph.buildForgetWords({}), /exactly one/);
+    assert.throws(() => graph.buildLearnWords({}), /requires a concept/);
+    assert.equal(graph.buildRecall({ seeds: ['a', 'b'], phrases: true }), 'GRAPH_RECALL seeds=a,b phrases=1');
+
+    const conn = fakeConn(() => 'ERROR,not_found');
+    assert.equal(await graph.learnedWords(conn, { word: 'dog' }), null);
+    assert.equal(await graph.forgetWords(conn, { word: 'dog' }), 0);
+});
+
 test('termIndex exposes weighted vocabulary statistics additively', async () => {
     const conn = fakeConn(() =>
         'SUCCESS,command=GRAPH_TERM_INDEX,action=stats,enabled=1,entries=12,' +

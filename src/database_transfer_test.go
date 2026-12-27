@@ -583,7 +583,7 @@ func TestReadsAnswerWhileAnExportRuns(t *testing.T) {
 		"GRAPH_NODE_GET id=n1", "GRAPH_EDGE_GET from=n1 to=n2 type=knows", "GRAPH_NEIGHBORS id=n1", "GRAPH_DEGREE id=n1",
 		"GRAPH_NEIGHBOR_TYPES id=n1", "GRAPH_QUERY MATCH (id='n1')-[:knows]->(*) RETURN edges",
 		"GRAPH_RECALL seeds=n1,n5 hops=3", "GRAPH_RECALL seeds=n1,n5 hops=3", "GRAPH_SIMILAR id=n1",
-		"GRAPH_CACHE stats", "GRAPH_CACHE links id=n1", "GRAPH_CACHE config sample=0.5",
+		"GRAPH_CACHE stats", "GRAPH_WORDS stats", "GRAPH_WORDS get word=n1", "GRAPH_CACHE links id=n1", "GRAPH_CACHE config sample=0.5",
 		"RECORD get table=people key=p01", "RECORD scan table=people", "RECORD select table=people field=age op=eq value=4",
 		"RECORD tables", "RECORD schema table=people", "PREDICT_QUERY key=apple table=words",
 		"SYSTEM_STATS", "LOG_FLUSH", "CLUSTER_STATUS", "ALIAS digest",
@@ -603,6 +603,7 @@ func TestReadsAnswerWhileAnExportRuns(t *testing.T) {
 	for _, line := range []string{
 		"INSERT hello", "PAIR_SET zz 1", "GRAPH_EDGE_SET from=n1 to=n9 type=likes", "RECORD set table=people key=p99 age=1",
 		"PREDICT_SET key=pear value=fruit prob=0.5 table=words", "GRAPH_CACHE put from=n1 to=n40 score=0.5",
+		"GRAPH_WORDS learn concept=c words=dog,cane",
 		"BATCH GRAPH_NODE_DEL items=" + batch,
 	} {
 		waiting[line] = answer(line)

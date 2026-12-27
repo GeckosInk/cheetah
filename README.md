@@ -481,6 +481,7 @@ name  layer   PAIR_SET / PAIR_GET / PAIR_DEL …   byte prefixes in a trie → n
   ├─ graph records        GRAPH_* — nodes/edges/adjacency under reserved \x01..\x05 prefixes
   ├─ record tables        RECORD — declared multi-field rows under the reserved \x06 prefix
   ├─ recall               GRAPH_RECALL / GRAPH_SIMILAR / GRAPH_TERM_INDEX
+  ├─ learned words        GRAPH_WORDS — synonyms and translations, under the reserved \x09 prefix
   └─ association cache    GRAPH_CACHE — what recall learned, under the reserved \x07 prefix
 side tables   PREDICT_*                          prediction_<name>.table files, not the trie
 control       DATABASE / RESET_DB / DB_CONFIG / DB_CREATE / DB_LIST · CLUSTER_* / FORK_ASSIGN
@@ -878,12 +879,13 @@ ERROR,graph_query_parse_failed:left_node_must_be_anchored_by_id
 
 | Command | What it means |
 | --- | --- |
-| `GRAPH_RECALL seeds=<t>[,…] [precision=] [hops=] [min_sources=] [direction=] [type=] [decay=] [expand=] [references=0\|1] [reference_limit=] [limit=] [branch_limit=] [budget=] [cache=on\|off\|serve] [cache_limit=]` | **The question you don't know how to ask.** Spreads activation from every seed at once and returns everything they co-activate, ranked, each hit carrying the seeds that reached it, its conceptual distance, the evidence path and a novelty score. Seeds may be free text. `min_sources=2` narrows it to convergences — what several seeds *share*. `references=1` hydrates bounded provenance. `decay=` is the base rate; cache evidence and the optional relation model adapt it without changing that caller input. |
+| `GRAPH_RECALL seeds=<t>[,…] [precision=] [hops=] [min_sources=] [direction=] [type=] [decay=] [expand=] [phrases=0\|1] [references=0\|1] [reference_limit=] [limit=] [branch_limit=] [budget=] [cache=on\|off\|serve] [cache_limit=]` | **The question you don't know how to ask.** Spreads activation from every seed at once and returns everything they co-activate, ranked, each hit carrying the seeds that reached it, its conceptual distance, the evidence path and a novelty score. Seeds may be free text. `min_sources=2` narrows it to convergences — what several seeds *share*. `references=1` hydrates bounded provenance. `decay=` is the base rate; cache evidence and the optional relation model adapt it without changing that caller input. |
 | `GRAPH_RECALL_ASYNC seeds=<t>[,…] [<recall options>]` | The same recall detached under a `graph_recall_<n>` job id. Without an explicit `budget=`, it uses the maximum bounded sweep (262 144) instead of the synchronous default (4 096). |
 | `GRAPH_RECALL_STATUS <job_id>` | Retrieves that recall by id and reports state/progress. The equivalent generic form is `JOB status id=<job_id>`. |
 | `GRAPH_RECALL_FETCH <job_id>` | `PENDING` while it runs, then the `GRAPH_RECALL` response; consumes the job. `JOB fetch id=<job_id>` keeps `job=` on the terminal response for correlation. |
 | `GRAPH_SIMILAR id=<id> [by=context\|lexical\|all] [limit=] [precision=]` | **"What else behaves like this?"** — nodes with the same neighbours (distributional) or the same words in their id (lexical). No edge between them is required. |
 | `GRAPH_TERM_INDEX [action=stats\|rebuild\|drop] [limit=] [cursor=]` | Maintenance of the derived `\x05gt:` lexical index that free-text seeds resolve through. Token document frequencies give rare words more weight than generic ones; a bounded trigram + edit-distance fallback repairs misspellings. It is never authoritative: exact ids and synonym edges keep working without it, and `rebuild` is resumable through `next_cursor`. |
+| `GRAPH_WORDS learn\|get\|stats …` | **What words mean the same.** Teaches concepts, groups of words in any language (`river`, `fiume`, `río`); a free-text seed then also resolves to the nodes that say another word of its concept. Unlike `synonym` edges, which join two nodes, this joins spellings. Forget with `DEL graph_words`. [Learned words](#learned-words-synonyms-and-translations). |
 | `GRAPH_CACHE stats\|config\|get\|links\|common\|put\|prune …` | **What recall learned.** A cache of *parallel, implicit tables* under `\x07gc:` holding the shortcuts and the convergences that earlier recalls paid for. It is never authoritative — erasing it changes no answer, only how long one takes. See [Association cache](#association-cache--what-recall-learned). |
 
 **In context** — the conversation has been touching Luna and Marco, and nobody has asked a question
@@ -1571,6 +1573,9 @@ node that does not exist yet (disable with `autocreate=0`).
 | `GRAPH_RECALL_ASYNC <same arguments>` / `GRAPH_RECALL_STATUS <job_id>` / `GRAPH_RECALL_FETCH <job_id>` | Submit, retrieve progress by id, then consume the final recall response. Generic `JOB status id=` / `JOB fetch id=` accept the same `graph_recall_<n>` id; the generic terminal response retains `job=`. |
 | `GRAPH_SIMILAR id=<id> [by=context\|lexical\|all] [limit=<n>]` | `count`, `truncated`, and `payload=` `[{id,score,context,lexical,shared_count,shared,labels}]`. |
 | `GRAPH_TERM_INDEX [action=stats\|rebuild\|drop] [limit=<n>] [cursor=<tok>]` | `entries`/`enabled` plus `weighted`, indexed `nodes`, distinct `tokens`, and `trigrams` (stats); `nodes`+`terms`+`next_cursor` (rebuild); `removed` (drop). |
+| `GRAPH_WORDS learn concept=<id> words=<a,b,…> [weight=<n>] [mode=set\|add]` / `learn items=<base64 json[]> [mode=] [continue_on_error=0\|1]` | `requested`, `applied`, `words`, `failed`, and `payload=` `[{index,error}]` when some failed. |
+| `GRAPH_WORDS get word=<w> [limit=<n>]` / `get concept=<id>` / `stats` | `payload=` `{word,concepts:[{concept,weight}],associates:[{word,strength,indexed}]}` or `{concept,words:[{word,weight}]}`; `concepts`+`words` counts (stats). `ERROR,not_found` for the unknown. |
+| `DEL graph_words word=<w>` / `concept=<id>` / `all=1` | `deleted` (concepts for `all=1`). |
 
 ```text
 [cheetah_data/graphlang]> GRAPH_NODE_GET id=alice
@@ -1754,7 +1759,8 @@ GRAPH_RECALL seeds=<term>[,<term>…]     # free text or node ids; base64:<list>
   [direction=out|in|both]   # default both — association is not directional
   [type=<t>[,…]]            # restrict the relations that carry activation
   [decay=<0..1>]            # base activation kept per hop, default 0.55; feedback adapts it
-  [expand=exact|lexical|synonyms|all]   # how seeds resolve, default all
+  [expand=exact|lexical|learned|synonyms|all]   # how seeds resolve, default all
+  [phrases=0|1]             # 1 = the seeds are the consecutive words of one text, default 0
   [synonym_types=<t>[,…]|-] # default synonym,alias,same_as,aka,abbreviation,acronym
   [references=0|1]           # hydrate complete sentence evidence, default 0
   [reference_limit=<n>]      # global sentence cap for this recall, default 32, max 256
@@ -1786,6 +1792,8 @@ Scoring, in one line each:
 - **Free-text seeds** may be whole sentences. A node's score is the rarity-weighted share of its own
   words the text covers; words of the text the node does not have count for a tenth, because a
   sentence names several things and the node that matches one of them well should not pay for the rest.
+- **Learned words** count for their `strength`: a node that says `river` answers the seed `fiume` with
+  the score `river` would give, times how much the two words mean the same.
 - **Convergence** combines the seeds in noisy-OR (`1 − Π(1 − aᵢ)`): a node two seeds each reach at
   0.55 scores **0.7975**, above either of their own direct neighbours. `bridge=true` marks it.
 - **`distance`** is conceptual depth: crossing a synonym edge costs a hop but no distance, because an
@@ -1867,6 +1875,37 @@ SUCCESS,command=GRAPH_TERM_INDEX,action=stats,enabled=1,entries=12,weighted=1,no
 SUCCESS,command=GRAPH_TERM_INDEX,action=rebuild,nodes=6,terms=12,next_cursor=*
 # next_cursor != * means there is more: pass it back as cursor=<token>
 ```
+
+#### Learned words: synonyms and translations
+
+The lexical index compares letters, so `fiume` never finds a node that says `river`. `GRAPH_WORDS`
+teaches the missing link. A *concept* is a group of words that mean one thing, in any language:
+
+```text
+[cheetah_data/default]> GRAPH_NODE_SET id=river:elva
+SUCCESS,node_set,id=river:elva
+[cheetah_data/default]> GRAPH_WORDS learn concept=river-n words=river,fiume,río
+SUCCESS,requested=1,applied=1,words=3,failed=0
+[cheetah_data/default]> GRAPH_RECALL seeds=fiume hops=1 include_seeds=1
+# payload seeds: [{"term":"fiume","matches":[{"id":"river:elva","score":0.495,"match":"learned","word":"river"}]}]
+```
+
+Many concepts travel in one call, with a weight where one sense is more common than another:
+
+```text
+GRAPH_WORDS learn items=<base64 of [{"concept":"02084071-n","words":["dog",{"word":"cane","weight":2}]}]>
+```
+
+- **How much two words mean the same** is their `strength`: the square root of the cosine between their
+  concepts. Words that share every sense get 1; `bank` and `shore` get less, because `bank` has other
+  senses. So teach a word's other senses too, even if no node uses them. A match reports `strength` when it
+  is below 1 (a repaired misspelling has one as well).
+- **Phrases** of up to four words are one word here, and win over their parts: with `guinea pig` learned, it
+  does not look for pigs. A client that splits its text into one seed per word passes `phrases=1`.
+- **A lesson only adds**, and repeating it changes nothing. `mode=add` instead sums the weights, for a client
+  that learns from observations. `DEL graph_words` forgets a word, a concept or everything.
+- **Nothing is inferred.** Plurals and conjugations are separate words until they are taught. The words
+  survive a term-index rebuild and travel with `DB_EXPORT`.
 
 Both commands are bounded by `branch_limit` (neighbours read per node and direction) and `budget`
 (edges hydrated in total). Hitting either ends the walk and reports `truncated=1` — a partial answer

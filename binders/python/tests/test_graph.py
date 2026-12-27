@@ -138,6 +138,40 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(result["decay_relations"], 2)
         self.assertEqual(result["decay_profile"], "abcd")
 
+    def test_expansion_is_spelled_by_name(self) -> None:
+        for value, spelled in ((True, "all"), (False, "exact"), ("lexical,learned", "lexical,learned")):
+            graph.recall(self.conn, ["a"], expand=value, phrases=True)
+            self.assertIn(f"expand={spelled} phrases=1", self.conn.commands[-1])
+
+    def test_learned_words_travel_as_one_json_token(self) -> None:
+        lines: list[str] = []
+
+        class Connection:
+            def send(self, line):
+                lines.append(line)
+                if " learn " in line:
+                    return parse_response("SUCCESS,requested=2,applied=2,words=3,failed=0")
+                return parse_response("ERROR,not_found")
+
+        conn = Connection()
+        result = graph.learn_words(conn, {"dog": ["dog", "cane"], "pig": {"guinea pig": 2}}, add=True)
+        self.assertEqual((result["applied"], result["words"], result["errors"]), (2, 3, []))
+        encoded = lines[0].split("items=", 1)[1].split(" ")[0]
+        self.assertEqual(
+            json.loads(base64.b64decode(encoded)),
+            [
+                {"concept": "dog", "words": ["dog", "cane"]},
+                {"concept": "pig", "words": [{"word": "guinea pig", "weight": 2}]},
+            ],
+        )
+        self.assertTrue(lines[0].endswith(" mode=add"))
+        self.assertIsNone(graph.learned_words(conn, word="guinea pig"))
+        self.assertEqual(lines[-1], "GRAPH_WORDS get word=x" + b"guinea pig".hex())
+        self.assertEqual(graph.forget_words(conn, concept="dog"), 0)
+        self.assertEqual(lines[-1], "DEL graph_words concept=dog")
+        with self.assertRaises(CheetahError):
+            graph.forget_words(conn)
+
     def test_term_index_exposes_weighted_vocabulary_statistics(self) -> None:
         result = graph.term_index(self.conn)
         self.assertTrue(result["weighted"])

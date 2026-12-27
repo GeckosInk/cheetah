@@ -88,6 +88,20 @@ class LiveServerTests(unittest.TestCase):
         result = graph.recall(self.conn, ["ctx:weather"], hops=1)
         self.assertTrue(any(a["id"] == "term:rain" for a in result["associations"]))
 
+    def test_learned_words_lead_to_the_same_node(self) -> None:
+        graph.set_node(self.conn, "word:river", props={"name": "river"})
+        self.assertEqual(graph.recall(self.conn, ["río"], include_seeds=True)["associations"], [])
+        graph.learn_words(self.conn, {"river-n": ["river", "fiume", "río"]})
+        for seed in ("río", "fiume"):
+            result = graph.recall(self.conn, [seed], include_seeds=True)
+            self.assertEqual([a["id"] for a in result["associations"]], ["word:river"])
+            self.assertEqual(result["seeds"][0]["matches"][0]["word"], "river")
+        learned = graph.learned_words(self.conn, word="río")
+        self.assertEqual({a["word"] for a in learned["associates"]}, {"river", "fiume"})
+        self.assertEqual(graph.word_stats(self.conn), {"concepts": 1, "words": 3})
+        self.assertEqual(graph.forget_words(self.conn, everything=True), 1)
+        self.assertIsNone(graph.learned_words(self.conn, word="río"))
+
     def test_graph_query_answer_projection_and_exact_count(self) -> None:
         graph.set_edge(self.conn, from_id="ql:a", to_id="ql:b", edge_type="t")
         for target in ("ql:c", "ql:d"):

@@ -99,7 +99,7 @@ need no label synchronization or inference. The graph stores one directed edge p
 triple; repeated identical RDF triples collapse naturally. Multiple distinct literal values must
 remain separate objects, not overwrite one scalar property on the subject.
 
-For literal nodes, use a reserved client namespace outside Cheetah's internal `\x01`…`\x08` range,
+For literal nodes, use a reserved client namespace outside Cheetah's internal `\x01`…`\x09` range,
 for example `lit:<sha256>`, and retain at least:
 
 ```json

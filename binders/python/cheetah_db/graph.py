@@ -29,6 +29,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from . import jobs as job_ops
 from .client import CheetahError
 from .protocol import (
+    encode_argument,
     Response,
     build_key_value_command,
     encode_json_argument,
@@ -66,6 +67,10 @@ __all__ = [
     "set_node",
     "similar",
     "term_index",
+    "learn_words",
+    "learned_words",
+    "word_stats",
+    "forget_words",
 ]
 
 #: Server-side caps, mirrored from ``src/graph_recall.go``. Requests above them
@@ -430,7 +435,8 @@ def recall(
     branch_limit: int = 1024,
     budget: int = 65536,
     min_sources: int = 1,
-    expand: bool | None = None,
+    expand: bool | str | None = None,
+    phrases: bool = False,
     references: bool = False,
     reference_limit: int | None = None,
     include_seeds: bool = False,
@@ -444,6 +450,11 @@ def recall(
     ``references=True`` also hydrates the stored sentences. Ask for
     ``include_seeds`` with it: a seed node is otherwise excluded from its own
     answer, so the node the turn is *about* never returns its own provenance.
+
+    ``expand`` is ``True`` (all), ``False`` (exact ids only) or a list such as
+    ``"lexical,learned"``. ``phrases=True`` reads the seeds as consecutive words
+    of one text, so a phrase taught by :func:`learn_words` is found even when
+    the caller already split it.
     """
     seed_list = [str(seed).strip() for seed in seeds if str(seed).strip()]
     if not seed_list:
@@ -465,6 +476,7 @@ def recall(
         budget=budget,
         min_sources=min_sources,
         expand=expand,
+        phrases=phrases,
         references=references,
         reference_limit=reference_limit,
         include_seeds=include_seeds,
@@ -487,7 +499,8 @@ def _recall_fields(
     branch_limit: int,
     budget: int | None,
     min_sources: int,
-    expand: bool | None,
+    expand: bool | str | None,
+    phrases: bool,
     references: bool,
     reference_limit: int | None,
     include_seeds: bool,
@@ -505,7 +518,10 @@ def _recall_fields(
         "min_sources": min_sources,
     }
     if expand is not None:
-        fields["expand"] = 1 if expand else 0
+        # The server names the expansions; it has no 1/0 spelling.
+        fields["expand"] = expand if isinstance(expand, str) else ("all" if expand else "exact")
+    if phrases:
+        fields["phrases"] = 1
     if references:
         fields["references"] = 1
         if reference_limit is not None:
@@ -546,7 +562,8 @@ def recall_async(
     branch_limit: int = 1024,
     budget: int | None = None,
     min_sources: int = 1,
-    expand: bool | None = None,
+    expand: bool | str | None = None,
+    phrases: bool = False,
     references: bool = False,
     reference_limit: int | None = None,
     include_seeds: bool = False,
@@ -575,6 +592,7 @@ def recall_async(
         budget=budget,
         min_sources=min_sources,
         expand=expand,
+        phrases=phrases,
         references=references,
         reference_limit=reference_limit,
         include_seeds=include_seeds,
@@ -709,6 +727,100 @@ def term_index(
         "cursor": response.cursor(),
         "response": response,
     }
+
+
+# --------------------------------------------------------------------------- #
+# Learned words: spellings that mean the same thing, in any language
+# --------------------------------------------------------------------------- #
+def learn_words(
+    conn: Any,
+    concepts: Mapping[str, Sequence[str] | Mapping[str, float]],
+    *,
+    add: bool = False,
+    continue_on_error: bool = False,
+) -> dict[str, Any]:
+    """Teach which words name the same concept; recall then follows any of them.
+
+    ``concepts`` maps a concept id to its words, or to ``{word: weight}`` when
+    some words mean it more often than others. A lesson only adds: words the
+    concept already had stay. Repeating it changes nothing unless ``add=True``,
+    which counts it as one more observation.
+
+    Teach *every* sense a word has, not just the useful one: how strongly two
+    words are associated falls with the senses they do not share.
+    """
+    if not concepts:
+        return {"requested": 0, "applied": 0, "words": 0, "failed": 0, "errors": []}
+    items = [
+        {
+            "concept": concept,
+            "words": [{"word": word, "weight": weight} for word, weight in words.items()]
+            if isinstance(words, Mapping)
+            else list(words),
+        }
+        for concept, words in concepts.items()
+    ]
+    fields = {
+        "items": encode_json_argument(items),
+        "mode": "add" if add else None,
+        "continue_on_error": 1 if continue_on_error else None,
+    }
+    line = build_key_value_command("GRAPH_WORDS learn", fields)
+    response = conn.send(line)
+    if not response.ok:
+        raise CheetahError(f"cheetah GRAPH_WORDS learn failed: {response.reason}", response=response)
+    return {
+        "requested": response.int_field("requested"),
+        "applied": response.int_field("applied"),
+        "words": response.int_field("words"),
+        "failed": response.int_field("failed"),
+        "errors": response.payload() or [],
+    }
+
+
+def learned_words(
+    conn: Any, *, word: str | None = None, concept: str | None = None, limit: int | None = None
+) -> dict[str, Any] | None:
+    """What was learned about one word or one concept, or ``None``.
+
+    For a word: its ``concepts`` and its ``associates``, strongest first, each
+    with ``strength`` and whether any node holds it (``indexed``). For a
+    concept: its ``words``.
+    """
+    fields = {**_word_selector(word, concept), "limit": limit}
+    response = conn.send(build_key_value_command("GRAPH_WORDS get", fields))
+    if not response.ok:
+        if response.error == "not_found":
+            return None
+        raise CheetahError(f"cheetah GRAPH_WORDS get failed: {response.reason}", response=response)
+    return response.payload()
+
+
+def word_stats(conn: Any) -> dict[str, int]:
+    """How many concepts and distinct words the database has learned."""
+    response = conn.send("GRAPH_WORDS stats")
+    if not response.ok:
+        raise CheetahError(f"cheetah GRAPH_WORDS stats failed: {response.reason}", response=response)
+    return {"concepts": response.int_field("concepts"), "words": response.int_field("words")}
+
+
+def forget_words(
+    conn: Any, *, word: str | None = None, concept: str | None = None, everything: bool = False
+) -> int:
+    """Forget one word, one concept or ``everything``; returns how many went."""
+    fields = {"all": 1} if everything else _word_selector(word, concept)
+    response = conn.send(build_key_value_command("DEL graph_words", fields))
+    if not response.ok:
+        if response.error == "not_found":
+            return 0
+        raise CheetahError(f"cheetah DEL graph_words failed: {response.reason}", response=response)
+    return response.int_field("deleted")
+
+
+def _word_selector(word: str | None, concept: str | None) -> dict[str, str]:
+    if (word is None) == (concept is None):
+        raise CheetahError("give exactly one of word and concept")
+    return {"word": encode_argument(word)} if word is not None else {"concept": normalize_id(concept)}
 
 
 # --------------------------------------------------------------------------- #

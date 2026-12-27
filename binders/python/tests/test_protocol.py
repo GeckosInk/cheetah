@@ -26,7 +26,7 @@ class ArgumentEncodingTests(unittest.TestCase):
     def test_reserved_namespaces_are_refused(self) -> None:
         for key in (
             b"\x01gn:node", b"\x05gt:term", b"\x06rr:row", b"\x07gc:cache",
-            b"\x08ri:index", "graph/edges", "idx/terms",
+            b"\x08ri:index", b"\x09gw:word", "graph/edges", "idx/terms",
         ):
             with self.assertRaises(ValueError):
                 protocol.assert_unreserved_key(key)

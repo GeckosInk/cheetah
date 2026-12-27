@@ -426,10 +426,16 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   then delete the old one: an interrupted write may leave a harmless stale candidate but must not
   leave an indexed row unreachable. Index creation and compaction build the derived generation before
   the schema rename/flag is the commit point; drop clears the flag before purging.
-- **Reserved trie prefixes now run `\x01`…`\x08`.** `\x06rr:` belongs to record-table rows,
-  `\x07gc:` to the graph association cache ([`graph_cache.go`](src/graph_cache.go)), and `\x08ri:`
-  to record secondary indexes, alongside the five graph prefixes. Never emit user keys under any of
+- **Reserved trie prefixes now run `\x01`…`\x09`.** `\x06rr:` belongs to record-table rows,
+  `\x07gc:` to the graph association cache ([`graph_cache.go`](src/graph_cache.go)), `\x08ri:`
+  to record secondary indexes and `\x09gw:` to learned words
+  ([`graph_words.go`](src/graph_words.go)), alongside the five graph prefixes. Never emit user keys under any of
   them; both binder codecs enforce the same range.
+- **Learned words are taught state, not a derived index.** `\x09gw:` rows cannot be rebuilt from the
+  graph, so no index maintenance (`GRAPH_TERM_INDEX action=drop|rebuild`) may touch them. Their writes
+  use the graph wrappers, because what a seed resolves to changes with them and a stored convergence
+  must read as stale; a purge bypasses the wrappers and bumps the epoch by hand. Every learn/forget
+  holds `Database.graphWordsMu`, since each lesson is a read-modify-write of two kinds of row.
 - **Activation that passes through a hub is damped; activation leaving a seed is not.**
   `graphRecallFanFactor` multiplies what a pass-through node forwards by `sqrt(8/degree)` above
   `graphRecallFreeFan` (8) links. Origins and synonym edges are exempt, so a one-hop recall stays
@@ -1144,7 +1150,7 @@ until the dispatcher boundary so an alias formatter can read it by name), `micro
   `microOK`/`microFail`/`microFailf`/`microPending`/`microSilent`, `microHandler`, `microCall`,
   `microCommandRegistry`, `ensureCommandRegistries` (the one-time `sync.Once` that builds all three
   package-level tables), `registerDefaultMicroCommands` (`ALIAS`, `BATCH`, `DEL`, `GRAPH_CACHE`,
-  `JOB`, `PAIR_PACK`, `RECORD`), `splitMicroArgs`,
+  `GRAPH_WORDS`, `JOB`, `PAIR_PACK`, `RECORD`), `splitMicroArgs`,
   `microParseBytes`/`microEncodeBytes`, `Database.executeMicroCommand`.
 - **Common mistakes:** `microSilent()` (empty `Status`) is the "only an error to propagate" case and
   renders as the empty string — do not confuse it with `microFail`. `microEncodeBytes` always emits
@@ -1181,12 +1187,13 @@ knowledge of the commands it runs and never needs editing when one is added.
 
 The `DEL` micro-command — one erasure verb with the scope in the arguments (`DEL values key=`,
 `DEL pairs key=`/`prefix=`, `DEL graph node=`/`from=`+`to=`, `DEL graph_cache scope=`,
-`DEL records table=`+`key=`/`drop=1`).
+`DEL graph_words word=`/`concept=`/`all=1`, `DEL records table=`+`key=`/`drop=1`).
 
 - **Key symbols:** `microDel`, `microDelValues`, `microDelPairs`, `microDelGraph`,
   `microDelGraphNode`, `microDelGraphEdge`, `microDelRecords`, `microRawResponse`; the
   `graph_cache` target is implemented in [`micro_graph_cache.go`](src/micro_graph_cache.go)
-  (`microDelGraphCache`) and only dispatched here.
+  (`microDelGraphCache`) and `graph_words` in [`micro_graph_words.go`](src/micro_graph_words.go)
+  (`microDelGraphWords`); both are only dispatched here.
 - **Common mistakes:** its error tokens are deliberately the *same words* the legacy commands used
   (`not_found`, `already_deleted`, `node_not_found`), which is what lets the aliases pass errors
   through unformatted. `RESET_DB` is not a `DEL` target — it is front-end scoped.
@@ -1437,6 +1444,37 @@ admits one edit through length 8 and two beyond it. Successful repairs surface a
   `Database.graphTermMu`. The metadata is derived and hidden but its writes still use the graph
   wrappers, preserving the single graph-cache epoch choke point. A legacy index is a supported
   degraded state, not permission to fabricate frequencies from a capped candidate page.
+
+#### [`src/graph_words.go`](src/graph_words.go)
+
+Learned words: which spellings, in any language, name the same concept. The lexical index compares
+letters and a `synonym` edge joins two *nodes*; this joins words, so a seed resolves to nodes that say
+it differently. Two rows per link, `\x09gw:w/<word>` → concepts and `\x09gw:c/<concept>` → words, each
+with a weight, in one compact versioned codec that refuses a truncated read.
+
+- **Strength** between two words is the square root of the cosine of their concept vectors: 1 when
+  they mean exactly the same things, low when an ambiguous word shares one sense of many. The root
+  keeps a single shared sense above ranking noise: on ragdoll's Italian questions over an English graph
+  it put the right fact first in 90.6% of cases, the plain cosine in 84.5%.
+- **Resolution** (`graphLearnedSubstitutes`, called by `graphResolveRecallSeeds`): windows of four
+  words down to one, a learned phrase suppressing the words inside it; an associated phrase matches
+  only nodes that say all of it. At most 512 peers are weighed and 16 followed, and only words the term
+  index knows. A word that has associates is not repaired as a typo.
+- **Key symbols:** `graphWordNormalize`, `encodeGraphWordRow`/`decodeGraphWordRow`, `graphWordsLearn`,
+  `graphWordsForgetConcept`/`Word`/`All`, `graphWordAssociates`, `graphWordNodes`; caps
+  `graphWordsMaxTokens` (4), `graphWordsMaxRow` (256), `graphWordsMaxPeers`, `graphWordsMaxAssociates`,
+  `graphWordsMinCosine`.
+- **Common mistakes:** check every cap before the first write, so a refused lesson leaves nothing
+  behind, and write the concept row last. Teach all senses of a word, even those that lead nowhere:
+  the cosine can only see the ambiguity it was told about.
+
+#### [`src/micro_graph_words.go`](src/micro_graph_words.go)
+
+The `GRAPH_WORDS` micro-command (`learn`, `get`, `stats`) and `DEL graph_words`. `learn` takes one
+concept inline or up to 4,096 as `items=<base64 json[]>`; `mode=set` (default) is idempotent, `mode=add`
+counts each repetition as one more observation. `get`/`stats` skip the write gate
+(`commandSkipsWriteGate`). A bad lesson is an `ERROR` answer (`graphWordsFailure`); a storage fault is a
+Go error.
 
 #### [`src/graph_cache_budget.go`](src/graph_cache_budget.go)
 
@@ -1788,6 +1826,13 @@ completion; invalid/query-changed/forged/stale continuation rejection; global DI
 paths; exact count beyond LIMIT; empty aggregates, missing fields, scalar type guards and tied
 extrema. Distinct entry/byte capacity guards are also exercised.
 
+#### [`src/graph_words_test.go`](src/graph_words_test.go)
+
+Learned words: the same associations from any language (and none with `expand=exact`), ambiguity
+lowering strength, phrases inside one seed and across seeds (`phrases=1`), idempotent and additive
+lessons, forgetting, refusal of bad lessons as a whole, the row codec, concurrent lessons with recalls,
+survival across a reopen, a term-index drop and an export/import.
+
 #### [`src/graph_recall_test.go`](src/graph_recall_test.go)
 
 Associative recall: multi-seed convergence and the `min_sources=2` view, novelty ordering (a distant
@@ -2015,7 +2060,7 @@ free-function command layers — [`lib/kv.js`](binders/nodejs/lib/kv.js) (the tw
 `references`, edges single and batched, `neighbors`/`neighborsAll`/`neighborTypes`/`degree`,
 `query` (including optional `complete` for joined/selected results), `buildTraversal` (bounded
 structured single-hop queries, delimiter-validated ids/types),
-`recall`/`recallBatched`, id-based `recallAsync`/`fetchRecall`/`awaitRecall`, `similar`,
+`recall`/`recallBatched`, `learnWords`/`learnedWords`/`wordStats`/`forgetWords`, id-based `recallAsync`/`fetchRecall`/`awaitRecall`, `similar`,
 `termIndex`, and the `GRAPH_AMBIGUITY_*` trio),
 [`lib/records.js`](binders/nodejs/lib/records.js) (the `RECORD` family plus `DEL records`, with
 `fieldSpec` validating a field declaration — reserved names included — before the wire, plus
@@ -2303,8 +2348,8 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   across seeds in **noisy-OR**, so a node two seeds reach outranks either seed's own neighbours —
   `min_sources=2` returns only those convergences, which is the "unexpected correlation" view.
   Seeds resolve by exact id, by IDF-weighted lexical overlap through the `\x05gt:` term index, by a
-  bounded trigram/edit-distance repair when an exact token misses, and through declared synonym
-  edges. Node `references` store complete readable sentences and feed the lexical index;
+  bounded trigram/edit-distance repair when an exact token misses, through learned words, and through
+  declared synonym edges. Node `references` store complete readable sentences and feed the lexical index;
   `references=1 [reference_limit=…]` returns them plus episodic payloads cited by `edge.props.src`.
   The caller's `decay` is a base: a quantized query-shape cache factor and an optional learned
   relation factor adapt ordinary edges, while missing evidence and synonym edges stay neutral/fixed.
@@ -2326,7 +2371,13 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   with it off needs `GRAPH_TERM_INDEX action=rebuild` before free-text seeds resolve. A pre-v2 index
   keeps exact lexical resolution but needs the same resumable rebuild for IDF/fuzzy mode; stats says
   `weighted=0` until completion. Exact ids and synonym edges work regardless.
-- **Gaps:** no dedicated async term-index rebuild. Recall itself already has the shared job path, and
+- **Learned words:** `GRAPH_WORDS learn` teaches which words, in any language, name one concept; a seed
+  then also resolves to the nodes that say another of them (`match:"learned"`, `word`, `strength`).
+  Nothing changes until something is taught, and `expand=` can leave it out. Owners:
+  [`graph_words.go`](src/graph_words.go), [`micro_graph_words.go`](src/micro_graph_words.go); tests:
+  [`graph_words_test.go`](src/graph_words_test.go).
+- **Gaps:** learned words are exact spellings (no inflection), and nothing learns them from use yet.
+  No dedicated async term-index rebuild. Recall itself already has the shared job path, and
   consolidation writes back through the association cache below.
 
 <a id="feature-graph-cache"></a>
@@ -2628,7 +2679,7 @@ plus the two front-end handlers. There is no generated API manifest.
 | `DB_CONFIG`, `DB_CREATE`, `DB_LIST` (engine-scoped) | [`engine.go`](src/engine.go) `engineControlCommand`, called by both front-ends |
 | `DB_EXPORT`, `DB_IMPORT` (engine-scoped, also `JOB submit`) | [`database_transfer.go`](src/database_transfer.go), [`database_export.go`](src/database_export.go), [`database_import.go`](src/database_import.go) |
 | `PAIR_PACK` (micro-command, also `JOB submit`) | [`pair_convert.go`](src/pair_convert.go) |
-| `ALIAS`, `BATCH`, `DEL`, `GRAPH_CACHE`, `JOB`, `RECORD` (micro-commands) | [`micro_alias.go`](src/micro_alias.go), [`batch.go`](src/batch.go), [`micro_del.go`](src/micro_del.go), [`micro_graph_cache.go`](src/micro_graph_cache.go), [`micro_job.go`](src/micro_job.go), [`jobs.go`](src/jobs.go), [`micro_record.go`](src/micro_record.go) |
+| `ALIAS`, `BATCH`, `DEL`, `GRAPH_CACHE`, `GRAPH_WORDS`, `JOB`, `RECORD` (micro-commands) | [`micro_alias.go`](src/micro_alias.go), [`batch.go`](src/batch.go), [`micro_del.go`](src/micro_del.go), [`micro_graph_cache.go`](src/micro_graph_cache.go), [`micro_job.go`](src/micro_job.go), [`jobs.go`](src/jobs.go), [`micro_record.go`](src/micro_record.go) |
 | `ALIAS list/get/keys/types/profile/digest` | [`micro_alias.go`](src/micro_alias.go), [`command_index.go`](src/command_index.go), [`binary_profile.go`](src/binary_profile.go) |
 | The binary framing itself (no command of its own — a codec over every line) | [`binary_protocol.go`](src/binary_protocol.go), [`server.go`](src/server.go) `handleBinaryConnection` |
 | `RECORD define/alter/compact/schema/tables/set/get/scan/select/reduce/where/index`, `DEL records` | [`micro_record.go`](src/micro_record.go), [`record_table.go`](src/record_table.go), [`record_index.go`](src/record_index.go), [`record_schema.go`](src/record_schema.go) |
@@ -2641,6 +2692,7 @@ plus the two front-end handlers. There is no generated API manifest.
 | `GRAPH_AMBIGUITY_SET/GET/RESOLVE` | [`graph_uncertainty.go`](src/graph_uncertainty.go) |
 | `GRAPH_RECALL` (including bounded complete references, adaptive decay, and the shared sync/job execution path), `GRAPH_SIMILAR`, `GRAPH_TERM_INDEX` | [`graph_recall.go`](src/graph_recall.go), [`graph_decay.go`](src/graph_decay.go), [`graph_term_index.go`](src/graph_term_index.go), [`micro_job.go`](src/micro_job.go) |
 | `GRAPH_CACHE stats/config/get/links/common/put/prune`, `DEL graph_cache` | [`micro_graph_cache.go`](src/micro_graph_cache.go), [`graph_cache.go`](src/graph_cache.go), [`graph_cache_budget.go`](src/graph_cache_budget.go), [`engine.go`](src/engine.go) |
+| `GRAPH_WORDS learn/get/stats`, `DEL graph_words` | [`micro_graph_words.go`](src/micro_graph_words.go), [`graph_words.go`](src/graph_words.go) |
 | `PREDICT_*` | [`prediction_table.go`](src/prediction_table.go), [`prediction_manager.go`](src/prediction_manager.go), [`jobs.go`](src/jobs.go) |
 | `CLUSTER_UPDATE/STATUS/MOVE/GOSSIP`, `FORK_ASSIGN` | [`cluster_scheduler.go`](src/cluster_scheduler.go), [`cluster_gossip.go`](src/cluster_gossip.go) |
 | `SYSTEM_STATS`, `LOG_FLUSH`, `FILE_CHECKPOINT` | [`database.go`](src/database.go), [`resource_monitor.go`](src/resource_monitor.go), [`logger.go`](src/logger.go), [`file_manager.go`](src/file_manager.go) |
@@ -2884,6 +2936,8 @@ seen in old docs are **client-side**; the server does not read them.
 | An edge update rewrites only changed property indexes and reads back current | [`TestGraphEdgeUpdateKeepsIndexesAndReadsCurrent`](src/graph_recall_test.go) |
 | Recall relevance on held-out data, load rate and latency | [`TestGraphQualityBenchmark`](src/graph_quality_bench_test.go) (`CHEETAHDB_GRAPH_BENCH=1`) |
 | Free-text seeds resolve lexically + through alias edges; `expand=exact` disables both | [`TestGraphRecallResolvesLexicalTermsAndSynonyms`](src/graph_recall_test.go) |
+| Learned words lead to the same context from any language; ambiguity lowers the association; phrases | [`TestGraphWordsLeadToTheSameContextInAnyLanguage`, `TestGraphWordsAmbiguityLowersTheAssociation`, `TestGraphWordsPhrases`](src/graph_words_test.go) |
+| `GRAPH_WORDS` lessons: idempotent, additive, refused whole, forgotten, kept across reopen/export | [`TestGraphWordsLessonsAreIdempotentAdditiveAndForgettable`, `TestGraphWordsRefusesBadLessonsWhole`, `TestGraphWordsLearnConcurrentlyAndSurviveReopen`, `TestGraphWordsTravelWithAnExport`](src/graph_words_test.go) |
 | Recall precision gates on declared edge confidence; `via` carries the modality | [`TestGraphRecallHonoursPrecisionAndConfidence`](src/graph_recall_test.go) |
 | Cache record is fixed-width and refuses a truncated read | [`TestGraphCacheEntryCodecRoundTrip`, `TestGraphCacheHeaderIsFixedWidth`](src/graph_cache_test.go) |
 | Admission is sampled but reinforcement never is; distance and strength bias it | [`TestGraphCacheAdmissionIsSampledButReinforcementIsNot`, `TestGraphCacheAdmissionPrefersDistantAssociations`](src/graph_cache_test.go) |
@@ -3018,6 +3072,8 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
   episodic reference hydration, `GRAPH_SIMILAR`, and the `\x05gt:` lexical term index behind
   `GRAPH_TERM_INDEX`, including IDF frequencies and bounded typo repair. Recall decay adapts from
   quantized per-query-shape cache evidence and optional relation-specific prediction rows.
+- Learned words under `\x09gw:`: `GRAPH_WORDS` teaches synonyms and translations, `GRAPH_RECALL` follows
+  them while resolving seeds, weighted by ambiguity. `DEL graph_words`.
 - Real-time association cache under `\x07gc:`: `GRAPH_RECALL` writes back the shortcuts and the
   convergences it discovers and reads them again for free, with sampled admission, `hits`/
   `observations` recurrence, and a resource-aware maintainer that prunes and compresses continuously

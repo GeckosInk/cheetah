@@ -220,6 +220,7 @@ func registerDefaultMicroCommands(registry *microCommandRegistry) {
 	registry.Register("BATCH", microBatch)
 	registry.Register("DEL", microDel)
 	registry.Register("GRAPH_CACHE", microGraphCache)
+	registry.Register("GRAPH_WORDS", microGraphWords)
 	registry.Register("JOB", microJobCommand)
 	registry.Register("PAIR_PACK", microPairPack)
 	registry.Register("RECORD", microRecord)

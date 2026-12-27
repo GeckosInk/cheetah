@@ -88,6 +88,7 @@ type Database struct {
 	recordStore      *RecordManager
 	graphCache       *graphCacheStore
 	graphTermMu      sync.Mutex // Serializza contatori/grammi derivati dell'indice lessicale.
+	graphWordsMu     sync.Mutex // Serializza le lezioni sulle parole (graph_words.go).
 	protocolProfiles *numericProfileStore
 	clusterMessenger *ClusterMessenger
 	jobs             *microJobManager
@@ -1641,6 +1642,11 @@ func commandSkipsWriteGate(command, args string) bool {
 	case "RECORD":
 		switch target, _ := cutMicroTarget(args); target {
 		case "get", "read", "scan", "select", "reduce", "where", "schema", "info", "describe", "tables", "list":
+			return true
+		}
+	case "GRAPH_WORDS":
+		switch target, _ := cutMicroTarget(args); target {
+		case "get", "read", "stats", "status", "info":
 			return true
 		}
 	case "GRAPH_CACHE":

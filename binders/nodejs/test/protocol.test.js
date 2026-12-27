@@ -189,6 +189,7 @@ test('assertUnreservedKey rejects the server reserved prefixes', () => {
     assert.throws(() => assertUnreservedKey('\x06rr:row'), /reserved control-byte/);
     assert.throws(() => assertUnreservedKey('\x07gc:cache'), /reserved control-byte/);
     assert.throws(() => assertUnreservedKey('\x08ri:index'), /reserved control-byte/);
+    assert.throws(() => assertUnreservedKey('\x09gw:word'), /reserved control-byte/);
     assert.throws(() => assertUnreservedKey('graph/edges'), /reserved namespace/);
     assert.throws(() => assertUnreservedKey('idx/whatever'), /reserved namespace/);
     assert.throws(() => assertUnreservedKey(''), /must not be empty/);

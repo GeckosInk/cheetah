@@ -12,6 +12,7 @@
 //	DEL graph  node=<id> [cascade=1]
 //	DEL graph  from=<a> to=<b> [type=<t>] [directed=0|1]
 //	DEL graph_cache [scope=links|queries|all] [limit=<n>]
+//	DEL graph_words word=<w> | concept=<id> | all=1
 //	DEL records table=<t> key=<k>
 //	DEL records table=<t> drop=1
 //
@@ -35,6 +36,8 @@ func microDel(db *Database, args microArgs) (microResponse, error) {
 		return db.microDelGraph(args)
 	case "graph_cache", "cache":
 		return db.microDelGraphCache(args)
+	case "graph_words", "words":
+		return db.microDelGraphWords(args)
 	case "records", "record":
 		return db.microDelRecords(args)
 	case "":

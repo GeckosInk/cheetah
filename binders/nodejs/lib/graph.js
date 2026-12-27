@@ -25,7 +25,9 @@
 
 const { CheetahError } = require('./client');
 const jobs = require('./jobs');
-const { buildKeyValueCommand, decodePayload, numericField, parseCursor } = require('./protocol');
+const {
+    buildKeyValueCommand, decodePayload, encodeArgument, numericField, parseCursor,
+} = require('./protocol');
 
 /** Hard server-side cap on `seeds=`; batching above it is the caller's job. */
 const MAX_RECALL_SEEDS = 32;
@@ -203,6 +205,7 @@ function buildRecall({
     minSources = null,
     expand = null,
     synonymTypes = undefined,
+    phrases = null,
     includeSeeds = null,
     seedLimit = null,
     references = null,
@@ -224,6 +227,7 @@ function buildRecall({
         expand,
         // `-` disables synonym expansion entirely; omitted keeps the default set.
         synonym_types: synonymTypes === undefined ? null : (commaList(synonymTypes) || '-'),
+        phrases: flag(phrases),
         include_seeds: flag(includeSeeds),
         seed_limit: seedLimit,
         references: flag(references),
@@ -237,6 +241,41 @@ function buildSimilar({ id, by = null, limit = null }) {
 
 function buildTermIndex({ action = 'stats', limit = null, cursor = null } = {}) {
     return buildKeyValueCommand('GRAPH_TERM_INDEX', { action, limit, cursor });
+}
+
+/**
+ * `GRAPH_WORDS learn` — which words name the same concept, in any language.
+ * `concepts` maps a concept id to an array of words, or to `{word: weight}`
+ * when some of them mean it more often than others.
+ */
+function buildLearnWords(concepts, { add = false, continueOnError = null } = {}) {
+    const items = Object.entries(concepts || {}).map(([concept, words]) => ({
+        concept,
+        words: Array.isArray(words)
+            ? words
+            : Object.entries(words).map(([word, weight]) => ({ word, weight })),
+    }));
+    if (items.length === 0) throw new CheetahError('cheetah GRAPH_WORDS learn requires a concept');
+    return buildKeyValueCommand('GRAPH_WORDS learn', {
+        items: encodeJsonArgument(items),
+        mode: add ? 'add' : null,
+        continue_on_error: flag(continueOnError),
+    });
+}
+
+function wordSelector({ word = null, concept = null }) {
+    if ((word === null) === (concept === null)) {
+        throw new CheetahError('give exactly one of word and concept');
+    }
+    return word === null ? { concept } : { word: encodeArgument(word) };
+}
+
+function buildLearnedWords({ limit = null, ...selector }) {
+    return buildKeyValueCommand('GRAPH_WORDS get', { ...wordSelector(selector), limit });
+}
+
+function buildForgetWords({ everything = false, ...selector }) {
+    return buildKeyValueCommand('DEL graph_words', everything ? { all: 1 } : wordSelector(selector));
 }
 
 /**
@@ -520,6 +559,7 @@ async function recall(conn, {
     minSources = 1,
     expand = null,
     synonymTypes = undefined,
+    phrases = null,
     includeSeeds = null,
     seedLimit = null,
     references = null,
@@ -544,6 +584,7 @@ async function recall(conn, {
         minSources,
         expand,
         synonymTypes,
+        phrases,
         includeSeeds,
         seedLimit,
         references,
@@ -668,6 +709,55 @@ async function termIndex(conn, options = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Learned words — spellings that mean the same thing, in any language
+// ---------------------------------------------------------------------------
+
+/**
+ * Teach words; recall then follows any of them to the nodes that hold another.
+ * A lesson only adds, and repeating it changes nothing unless `add` is set.
+ * Teach every sense a word has: how strongly two words are associated falls
+ * with the senses they do not share.
+ */
+async function learnWords(conn, concepts, options = {}) {
+    const response = await commandOrThrow(conn, buildLearnWords(concepts, options), 'GRAPH_WORDS learn');
+    return {
+        requested: numericField(response.fields, 'requested', 0),
+        applied: numericField(response.fields, 'applied', 0),
+        words: numericField(response.fields, 'words', 0),
+        failed: numericField(response.fields, 'failed', 0),
+        errors: decodePayload(response.fields) || [],
+    };
+}
+
+/** What was learned about one `word` or one `concept`, or null. */
+async function learnedWords(conn, selector) {
+    const response = await conn.send(buildLearnedWords(selector));
+    if (!response.ok) {
+        if (response.error === 'not_found') return null;
+        throw new CheetahError(`cheetah GRAPH_WORDS get failed: ${response.error || response.raw}`);
+    }
+    return decodePayload(response.fields);
+}
+
+async function wordStats(conn) {
+    const response = await commandOrThrow(conn, 'GRAPH_WORDS stats', 'GRAPH_WORDS stats');
+    return {
+        concepts: numericField(response.fields, 'concepts', 0),
+        words: numericField(response.fields, 'words', 0),
+    };
+}
+
+/** Forget one `word`, one `concept`, or `everything`; returns how many went. */
+async function forgetWords(conn, selector) {
+    const response = await conn.send(buildForgetWords(selector));
+    if (!response.ok) {
+        if (response.error === 'not_found') return 0;
+        throw new CheetahError(`cheetah DEL graph_words failed: ${response.error || response.raw}`);
+    }
+    return numericField(response.fields, 'deleted', 0);
+}
+
+// ---------------------------------------------------------------------------
 // Ambiguity — several readings that exclude each other
 // ---------------------------------------------------------------------------
 
@@ -754,6 +844,9 @@ module.exports = {
     buildEdgeGet,
     buildEdgeSet,
     buildEdgeSetBatch,
+    buildForgetWords,
+    buildLearnWords,
+    buildLearnedWords,
     buildNeighborTypes,
     buildNeighbors,
     buildNodeDel,
@@ -770,9 +863,12 @@ module.exports = {
     deleteNode,
     encodeJsonArgument,
     fetchRecall,
+    forgetWords,
     getEdge,
     getNode,
     getNodes,
+    learnWords,
+    learnedWords,
     neighborTypes,
     neighbors,
     neighborsAll,
@@ -787,4 +883,5 @@ module.exports = {
     setNode,
     similar,
     termIndex,
+    wordStats,
 };
