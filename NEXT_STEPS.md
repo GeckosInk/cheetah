@@ -109,6 +109,19 @@ it *before* the `SCAN` refactor, with expectations captured from a server runnin
 the way the `DEL`/`JOB` expectations were.
 
 # Done (implemented + verified by tests — do not re-add):
+- **Faster repeated graph walks and better relationship matching.** [`graph_lookup.go`](src/graph_lookup.go)
+  reuses complete small neighbourhoods and edge addresses. Traversals still verify each edge.
+  Multihop expansion spends one slot per distinct next node and seeks a typed final destination.
+  `GRAPH_SIMILAR` finds common sources and targets in the requested direction and rewards additional
+  shared relation types. On a seeded WebNLG split, the top ten peers supplied the missing predicate
+  and object for 31 of 350 subjects, up from 23 (`TestGraphSimilarHeldOutFacts`).
+  Across three 500 ms runs of `BenchmarkCommandMix` on an M1 Pro against `792bed2`, median time
+  fell from 8.26 to 6.17 µs for queries, 9.34 to 7.36 µs for neighbours and 183 to 125 µs for
+  recall. `BenchmarkGraphQueryStreamingJoin` fell from 178 to 86 µs for a 64-row join and group.
+  Recall allocated 72 KB per request, down from 205 KB.
+  The 80k-edge synthetic run showed the tradeoff for low reuse. Random neighbour p50 rose from
+  27.2 to 29.2 µs and load rate fell from 7,925 to 7,552 edges/s. Community recall p50 fell from
+  1.06 to 1.00 ms with identical recall@10. See [the benchmark](src/graph_quality_bench_test.go).
 - **Texts can be compared with the learned words.** `GRAPH_WORDS compare` scores how much two texts say the same, `importance` makes grammatical words count little, `other` gives the weight of the senses a client did not teach, and a word the graph already says leans less on its stand-ins. Measured from ragdoll with Wiktionary and WordNet: see ragdoll's `docs/REASONING.md`. — [`src/graph_words_test.go`](src/graph_words_test.go).
 - **Recall understands synonyms and other languages.** `GRAPH_WORDS` ([`src/graph_words.go`](src/graph_words.go), [`src/micro_graph_words.go`](src/micro_graph_words.go)) teaches which words name one concept; `GRAPH_RECALL` follows them while resolving free-text seeds, scaled by how much the two words share, and each match says the `word` and `strength` it came through. The Python binder's `recall(expand=True|False)` used to send `1`/`0`, which the server refuses; it now sends the names. Taught state under `\x09gw:`, never rebuilt from the graph. Measured from ragdoll with WordNet and the Italian and Spanish wordnets on an English graph of 1,100 nodes (hand-translated questions, fresh worlds): the right fact ranks first for 98% of the Italian and 90% of the Spanish questions, 45% without it; teaching 61,790 concepts takes 8.5 s and a whole ragdoll retrieval costs 0.6 ms more (5.9 → 6.5 ms). — [`src/graph_words_test.go`](src/graph_words_test.go).
 - **A database fits in one file, and comes back compact.** `DB_EXPORT <name>` writes values, names and side files as checksummed compressed blocks ([`src/database_export.go`](src/database_export.go)); `DB_IMPORT <name>` rebuilds the trie bottom-up from the sorted names ([`src/pair_build.go`](src/pair_build.go), [`src/database_import.go`](src/database_import.go)), so each node and jump is written once and no dead space survives. Absolute keys are preserved; stride and packing may change on import, key slots may not. The export is one instant of the database: writers wait at `Database.writeGate`, readers do not. The import is built aside and renamed into place, and an interrupted `replace=1` is finished at the next start. Measured on real WebNLG graphs (229,050 names, 224,054 values): stride 2, 64.9 MiB → 6.0 MB file → 54.7 MiB copy, import 5.9 s; stride 1, 74.1 → 64.9 MiB, import 6.6 s; writes paused 0.4 s on a quiet database and 1.5 s on a cold one under traffic, reads p99 under 3.4 ms. Verified by [`src/database_transfer_test.go`](src/database_transfer_test.go) and [`src/pair_build_test.go`](src/pair_build_test.go); both binders wrap it.

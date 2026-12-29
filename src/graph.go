@@ -1033,15 +1033,18 @@ func (db *Database) executeGraphQueryMultiHop(plan *graphQueryPlan) ([]GraphEdge
 			continue
 		}
 
-		adjPrefix := graphAdjOutScanPrefix(state.Node, plan.EdgeType)
-		if plan.Direction == "in" {
-			adjPrefix = graphAdjInScanPrefix(state.Node, plan.EdgeType)
+		// Solo all'ultimo passo la destinazione è un vincolo anche
+		// sull'espansione. Cercarla direttamente evita il taglio sugli hub.
+		var target graphQueryNodePattern
+		if state.Hops+1 == plan.MaxHops {
+			target = plan.Right
 		}
+		adjPrefix := graphQueryAdjPrefix(state.Node, plan.EdgeType, plan.Direction, target)
 		branchFetch := plan.BranchLimit
 		if branchFetch < graphDefaultScanPage {
 			branchFetch = graphDefaultScanPage
 		}
-		candidates := make([]graphTraversalCandidate, 0, plan.BranchLimit)
+		var candidates []graphTraversalCandidate
 		consumed := 0
 		_, err := exec.scan(adjPrefix, nil, func(edge GraphEdgeRecord, _ []byte) (bool, error) {
 			consumed++
@@ -1117,10 +1120,17 @@ func (db *Database) executeGraphQueryMultiHop(plan *graphQueryPlan) ([]GraphEdge
 			}
 			return candidates[i].Weight > candidates[j].Weight
 		})
-		if len(candidates) > plan.BranchLimit {
-			candidates = candidates[:plan.BranchLimit]
-		}
+		// Due archi paralleli portano allo stesso stato. Il primo è già
+		// il meno costoso e lascia un posto libero per un altro vicino.
+		expanded := make(map[string]struct{}, min(plan.BranchLimit, len(candidates)))
 		for _, cand := range candidates {
+			if len(expanded) == plan.BranchLimit {
+				break
+			}
+			if _, duplicate := expanded[cand.NextNode]; duplicate {
+				continue
+			}
+			expanded[cand.NextNode] = struct{}{}
 			if len(queue) >= graphQueryMaxFrontier {
 				return nil, nil, fmt.Errorf("graph_query_frontier_exceeded")
 			}
@@ -1563,6 +1573,7 @@ type graphEdgeMemo struct {
 	key     uint64
 	payload []byte
 	record  GraphEdgeRecord
+	out, in []byte
 }
 
 // graphEdgeMemoSlots limita la memoria degli archi decodificati (mappatura
@@ -1576,27 +1587,64 @@ const graphEdgeMemoSlots = 1 << 14
 // Il payload si legge sempre, dalla sua cache, e il memo vale solo se i byte
 // sono gli stessi: così nessuna scrittura deve ricordarsi di invalidarlo.
 func (db *Database) graphGetEdgeByPairKey(pairKey []byte) (GraphEdgeRecord, bool, error) {
-	key, err := db.getPairValue(pairKey)
+	memo, err := db.graphLoadEdge(pairKey)
+	if memo == nil {
+		return GraphEdgeRecord{}, false, err
+	}
+	return memo.record, true, nil
+}
+
+func (db *Database) graphLoadEdge(pairKey []byte) (*graphEdgeMemo, error) {
+	key, err := db.graphEdgeKey(pairKey)
 	if err != nil {
 		if errors.Is(err, errPairNotFound) {
-			return GraphEdgeRecord{}, false, nil
+			return nil, nil
 		}
-		return GraphEdgeRecord{}, false, err
+		return nil, err
 	}
 	payload, err := db.readValuePayload(key)
 	if err != nil {
-		return GraphEdgeRecord{}, false, err
+		return nil, err
 	}
 	slot := uint32(key % graphEdgeMemoSlots)
 	if memo := db.graphEdges.load(slot); memo != nil && memo.key == key && bytes.Equal(memo.payload, payload) {
-		return memo.record, true, nil
+		return memo, nil
 	}
 	memo := &graphEdgeMemo{key: key, payload: payload}
 	if err := json.Unmarshal(payload, &memo.record); err != nil {
-		return GraphEdgeRecord{}, false, err
+		return nil, err
+	}
+	edge := &memo.record
+	if len(edge.From)+len(edge.Type)+len(edge.To) <= graphAddressMaxBytes && db.graphLookupCanGrow() {
+		memo.out = graphAdjOutPairKey(edge.From, edge.Type, edge.To, edge.Directed)
+		memo.in = graphAdjInPairKey(edge.To, edge.Type, edge.From, edge.Directed)
 	}
 	db.graphEdges.slot(slot).Store(memo)
-	return memo.record, true, nil
+	return memo, nil
+}
+
+// Un puntatore di adiacenza riciclato non deve portare fuori dal
+// vicinato richiesto, nemmeno durante una recall o una cancellazione.
+func (db *Database) graphAdjacentEdge(row PairScanResult) (GraphEdgeRecord, bool, error) {
+	name, err := db.readValuePayload(row.Key)
+	if err != nil || !bytes.HasPrefix(name, []byte(graphEdgePrefix)) {
+		return GraphEdgeRecord{}, false, err
+	}
+	memo, err := db.graphLoadEdge(name)
+	if memo == nil {
+		return GraphEdgeRecord{}, false, err
+	}
+	edge := memo.record
+	expected := memo.out
+	if bytes.HasPrefix(row.Value, []byte(graphAdjInPrefix)) {
+		expected = memo.in
+		if expected == nil {
+			expected = graphAdjInPairKey(edge.To, edge.Type, edge.From, edge.Directed)
+		}
+	} else if expected == nil {
+		expected = graphAdjOutPairKey(edge.From, edge.Type, edge.To, edge.Directed)
+	}
+	return edge, bytes.Equal(expected, row.Value), nil
 }
 
 // graphEnsurePairPayload scrive una riga d'indice solo se manca o se dice altro.
@@ -1784,11 +1832,7 @@ func (db *Database) graphDeleteNodeEdges(nodeID string) error {
 				break
 			}
 			for _, res := range results {
-				payload, err := db.readValuePayload(res.Key)
-				if err != nil {
-					continue
-				}
-				edge, found, err := db.graphGetEdgeByPairKey(payload)
+				edge, found, err := db.graphAdjacentEdge(res)
 				if err != nil || !found {
 					continue
 				}
@@ -1869,7 +1913,7 @@ func (db *Database) graphDeletePairAndPayload(pairKey []byte) (bool, error) {
 
 // graphAdjacencyInitialCap è la capacità iniziale dei risultati di
 // graphScanAdjacency e dei link di graphRecallLinks.
-const graphAdjacencyInitialCap = 16
+const graphAdjacencyInitialCap = 8
 
 func (db *Database) graphScanAdjacency(
 	prefix []byte,
@@ -1878,62 +1922,59 @@ func (db *Database) graphScanAdjacency(
 	filter func(*GraphEdgeRecord) bool,
 ) ([]GraphEdgeRecord, []byte, error) {
 	limit = graphNormalizeLimit(limit)
-	// La capacità iniziale è quella di una pagina, non del limite: un nodo
-	// con quattro archi interrogato con limit=256 riservava 256 record interi
-	// (il 40% dei byte allocati da un GRAPH_RECALL). append cresce se serve.
 	out := make([]GraphEdgeRecord, 0, min(limit, graphAdjacencyInitialCap))
-	pageSize := graphDefaultScanPage
-	if limit < pageSize {
-		pageSize = limit
-	}
-	if pageSize < 1 {
-		pageSize = 1
-	}
-	var currentCursor []byte
-	if len(cursor) > 0 {
-		currentCursor = append([]byte{}, cursor...)
-	}
-	pageCount := 0
-	for len(out) < limit {
-		results, nextCursor, err := db.PairScanWithOptions(prefix, pageSize, currentCursor, true)
+	next, err := db.graphVisitAdjacency(prefix, limit, cursor, func(edge GraphEdgeRecord) bool {
+		if filter != nil && !filter(&edge) {
+			return false
+		}
+		out = append(out, edge)
+		return true
+	})
+	return out, next, err
+}
+
+// Il visitatore restituisce true per ogni arco che conta nel limite. La
+// recall costruisce direttamente i link senza una seconda copia degli archi.
+func (db *Database) graphVisitAdjacency(prefix []byte, limit int, currentCursor []byte, visit func(GraphEdgeRecord) bool) ([]byte, error) {
+	limit = graphNormalizeLimit(limit)
+	pageSize := min(graphDefaultScanPage, limit)
+	accepted, pageCount := 0, 0
+	for accepted < limit {
+		results, nextCursor, err := db.graphAdjacencyPage(prefix, pageSize, currentCursor)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if len(results) == 0 {
-			return out, nil, nil
+			return nil, nil
 		}
 		for index, res := range results {
-			edgePairKey, err := db.readValuePayload(res.Key)
-			if err != nil || len(edgePairKey) == 0 {
-				continue
-			}
-			edge, found, err := db.graphGetEdgeByPairKey(edgePairKey)
+			edge, found, err := db.graphAdjacentEdge(res)
 			if err != nil || !found {
 				continue
 			}
-			if filter != nil && !filter(&edge) {
+			if !visit(edge) {
 				continue
 			}
-			out = append(out, edge)
-			if len(out) >= limit {
+			accepted++
+			if accepted >= limit {
 				// Il filtro può riempire l'output a metà della pagina interna:
 				// ripartire da nextCursor salterebbe i risultati non consumati.
 				if index+1 < len(results) {
-					return out, append([]byte(nil), res.Value...), nil
+					return append([]byte(nil), res.Value...), nil
 				}
-				return out, nextCursor, nil
+				return nextCursor, nil
 			}
 		}
 		pageCount++
 		if len(nextCursor) == 0 || len(results) < pageSize {
-			return out, nil, nil
+			return nil, nil
 		}
 		if pageCount >= graphMaxScanPages {
-			return out, nextCursor, nil
+			return nextCursor, nil
 		}
 		currentCursor = nextCursor
 	}
-	return out, nil, nil
+	return nil, nil
 }
 
 func (db *Database) graphCountAdjacencyPrefix(prefix []byte, weighted bool) (int, float64, error) {
@@ -1943,7 +1984,7 @@ func (db *Database) graphCountAdjacencyPrefix(prefix []byte, weighted bool) (int
 	totalWeight := 0.0
 	pageCount := 0
 	for {
-		results, nextCursor, err := db.PairScanWithOptions(prefix, limit, cursor, true)
+		results, nextCursor, err := db.graphAdjacencyPage(prefix, limit, cursor)
 		if err != nil {
 			return totalCount, totalWeight, err
 		}
@@ -1953,11 +1994,7 @@ func (db *Database) graphCountAdjacencyPrefix(prefix []byte, weighted bool) (int
 		totalCount += len(results)
 		if weighted {
 			for _, res := range results {
-				edgePairKey, err := db.readValuePayload(res.Key)
-				if err != nil || len(edgePairKey) == 0 {
-					continue
-				}
-				edge, found, err := db.graphGetEdgeByPairKey(edgePairKey)
+				edge, found, err := db.graphAdjacentEdge(res)
 				if err != nil || !found {
 					continue
 				}
@@ -1983,7 +2020,7 @@ func (db *Database) graphScanNeighborTypes(
 	weighted bool,
 ) ([]graphRelationTypeCount, []byte, error) {
 	limit = graphNormalizeLimit(limit)
-	results, nextCursor, err := db.PairScanWithOptions(prefix, limit, cursor, true)
+	results, nextCursor, err := db.graphAdjacencyPage(prefix, limit, cursor)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2000,11 +2037,7 @@ func (db *Database) graphScanNeighborTypes(
 		}
 		bucket.Count++
 		if weighted {
-			edgePairKey, err := db.readValuePayload(res.Key)
-			if err != nil || len(edgePairKey) == 0 {
-				continue
-			}
-			edge, found, err := db.graphGetEdgeByPairKey(edgePairKey)
+			edge, found, err := db.graphAdjacentEdge(res)
 			if err != nil || !found {
 				continue
 			}
@@ -2257,13 +2290,22 @@ func graphEdgePairKey(fromID string, toID string, edgeType string, directed bool
 }
 
 func graphAdjOutPairKey(fromID string, edgeType string, toID string, directed bool) []byte {
-	typePart := graphEncodeSegment(edgeType)
-	return []byte(fmt.Sprintf("%s%s/%s/%s/%d", graphAdjOutPrefix, graphEncodeSegment(fromID), typePart, graphEncodeSegment(toID), boolToInt(directed)))
+	return graphAdjPairKey(graphAdjOutPrefix, fromID, edgeType, toID, directed)
 }
 
 func graphAdjInPairKey(toID string, edgeType string, fromID string, directed bool) []byte {
-	typePart := graphEncodeSegment(edgeType)
-	return []byte(fmt.Sprintf("%s%s/%s/%s/%d", graphAdjInPrefix, graphEncodeSegment(toID), typePart, graphEncodeSegment(fromID), boolToInt(directed)))
+	return graphAdjPairKey(graphAdjInPrefix, toID, edgeType, fromID, directed)
+}
+
+func graphAdjPairKey(prefix, anchor, edgeType, peer string, directed bool) []byte {
+	enc := base64.RawURLEncoding
+	key := make([]byte, 0, len(prefix)+enc.EncodedLen(len(anchor))+enc.EncodedLen(len(edgeType))+enc.EncodedLen(len(peer))+4)
+	key = append(key, prefix...)
+	for _, part := range []string{anchor, edgeType, peer} {
+		key = enc.AppendEncode(key, []byte(part))
+		key = append(key, '/')
+	}
+	return append(key, '0'+byte(boolToInt(directed)))
 }
 
 func graphAdjOutScanPrefix(fromID string, edgeType string) []byte {

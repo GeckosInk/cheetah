@@ -450,3 +450,56 @@ func runSyntheticGraphLoad(t *testing.T, stride int) {
 	}
 	t.Logf("close elapsed=%s", time.Since(start).Round(time.Millisecond))
 }
+
+// La sovrapposizione dei tipi è anche un segnale dell'ordinamento. Per
+// misurarne l'utilità nascondiamo un fatto per soggetto prima del caricamento:
+// uno dei primi dieci vicini suggerisce proprio quel predicato e oggetto?
+func TestGraphSimilarHeldOutFacts(t *testing.T) {
+	if os.Getenv("CHEETAHDB_GRAPH_BENCH") != "1" {
+		t.Skip("set CHEETAHDB_GRAPH_BENCH=1 to run")
+	}
+	bySubject := make(map[string][]qualityTriple)
+	known := make(map[qualityTriple]bool)
+	for _, entry := range loadQualityEntries(t, "train") {
+		for _, fact := range entry.Triples {
+			if !known[fact] {
+				known[fact] = true
+				bySubject[fact.From] = append(bySubject[fact.From], fact)
+			}
+		}
+	}
+	var subjects []string
+	for id := range bySubject {
+		subjects = append(subjects, id)
+	}
+	sort.Strings(subjects)
+	rng := rand.New(rand.NewSource(42))
+	var held []qualityTriple
+	var items []map[string]any
+	for _, id := range subjects {
+		facts := bySubject[id]
+		if len(facts) >= 4 && !strings.ContainsAny(id, " \t") {
+			fact := facts[rng.Intn(len(facts))]
+			delete(known, fact)
+			held = append(held, fact)
+		}
+		for _, fact := range facts {
+			if known[fact] {
+				items = append(items, map[string]any{"from": id, "type": fact.Type, "to": fact.To})
+			}
+		}
+	}
+	db, _ := qualityBenchDatabase(t, 2)
+	qualityWriteEdges(t, db, items)
+	hits := 0
+	for _, fact := range held {
+		resp := qualityExec(t, db, "GRAPH_SIMILAR id="+fact.From+" by=context limit=10")
+		for _, match := range decodeQualityPayload[[]graphSimilarMatch](t, resp) {
+			if known[qualityTriple{match.ID, fact.Type, fact.To}] {
+				hits++
+				break
+			}
+		}
+	}
+	t.Logf("similar held-out queries=%d hits@10=%d", len(held), hits)
+}

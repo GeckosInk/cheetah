@@ -866,3 +866,47 @@ func TestGraphEdgeUpdateKeepsIndexesAndReadsCurrent(t *testing.T) {
 		t.Fatalf("a weight-only update left %d index rows, want 2", got)
 	}
 }
+
+func TestGraphSimilarDirectionalPeers(t *testing.T) {
+	for _, stride := range []int{1, 2} {
+		t.Run(fmt.Sprint(stride), func(t *testing.T) {
+			db := newAdaptiveTestDB(t, stride, true, 4096)
+			for _, spec := range []string{
+				"from=a to=out type=r", "from=z to=out type=r", "from=z to=out type=s",
+				"from=in to=a type=r", "from=in to=y type=r",
+				"from=out to=wrong type=r", "from=wrong to=in type=r",
+			} {
+				assertCommandPrefix(t, db, "GRAPH_EDGE_SET "+spec, "SUCCESS")
+			}
+			// Il taglio prima dell'idratazione non deve preferire i primi
+			// otto id se raggiungono il vicino con un'altra relazione.
+			for i := 0; i < graphSimilarCandidateFactor; i++ {
+				assertCommandPrefix(t, db, fmt.Sprintf("GRAPH_EDGE_SET from=b%d to=out type=s", i), "SUCCESS")
+			}
+			for _, tc := range []struct{ direction, want string }{{"out", "z"}, {"in", "y"}} {
+				var matches []graphSimilarMatch
+				decodePayloadField(t, assertCommandPrefix(t, db, "GRAPH_SIMILAR id=a by=context limit=1 direction="+tc.direction, "SUCCESS"), &matches)
+				if len(matches) != 1 || matches[0].ID != tc.want || matches[0].SharedCount != 1 || matches[0].Context != 1 {
+					t.Fatalf("%s: expected %s with one shared peer, got %+v", tc.direction, tc.want, matches)
+				}
+			}
+		})
+	}
+}
+
+func TestGraphSimilarRelationProfile(t *testing.T) {
+	db := newRecallTestDB(t)
+	for _, spec := range []string{
+		"from=a to=rome type=home", "from=a to=red type=team",
+		"from=other to=rome type=home", "from=blue to=other type=team",
+		"from=peer to=rome type=home", "from=peer to=blue type=team",
+		"from=unrelated to=milan type=home", "from=unrelated to=green type=team",
+	} {
+		assertCommandPrefix(t, db, "GRAPH_EDGE_SET "+spec, "SUCCESS")
+	}
+	var matches []graphSimilarMatch
+	decodePayloadField(t, assertCommandPrefix(t, db, "GRAPH_SIMILAR id=a by=context", "SUCCESS"), &matches)
+	if len(matches) != 2 || matches[0].ID != "peer" || matches[1].ID != "other" || matches[0].Context <= matches[1].Context {
+		t.Fatalf("expected same-direction evidence to break the tie: %+v", matches)
+	}
+}

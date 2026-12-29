@@ -50,7 +50,12 @@ type Database struct {
 	writeGate sync.RWMutex
 	// prepareTransfer viene dall'Engine: un Database non vede il registro di cui
 	// fa parte, ma DB_EXPORT e DB_IMPORT devono poter girare come job.
-	prepareTransfer    func(command, args string) (jobTask, microResponse)
+	prepareTransfer func(command, args string) (jobTask, microResponse)
+	// Una generazione per byte iniziale. Anche PAIR_SET/DEL diretti possono
+	// riassegnare un nome usato da un indice in memoria (graph_lookup.go).
+	pairGeneration     [256]atomic.Uint64
+	graphNeighborhoods pagedIndex[graphNeighborhood]
+	graphAddresses     pagedIndex[graphEdgeAddress]
 	graphEdges         pagedIndex[graphEdgeMemo] // Archi decodificati, vedi graphGetEdgeByPairKey
 	fileManager        *FileManager
 	pairTableCache     *pairTableCache
@@ -795,6 +800,7 @@ func (db *Database) setPairValue(value []byte, absKey uint64, hidden bool) error
 	}
 	db.pairMutationMu.Lock()
 	defer db.pairMutationMu.Unlock()
+	defer db.pairGeneration[value[0]].Add(1)
 	return db.insertPairAt(0, value, 0, absKey, hidden)
 }
 
@@ -1336,6 +1342,7 @@ func (db *Database) deletePairValue(value []byte) (bool, error) {
 	}
 	db.pairMutationMu.Lock()
 	defer db.pairMutationMu.Unlock()
+	defer db.pairGeneration[value[0]].Add(1)
 	deleted, _, err := db.deletePairAt(0, value, 0)
 	return deleted, err
 }

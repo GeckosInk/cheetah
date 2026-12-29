@@ -1697,7 +1697,9 @@ GRAPH_QUERY MATCH (<left>)<-[:<type|*>]-(<right>)     # incoming adjacency
   across every nested join/filter. Multihop also caps its frontier at 4,096 states. Retained row JSON
   is capped at 8 MiB, node memoization at 64 records, query text at 64 KiB, associations at 8,
   selected/group/projected fields at 32, IN lists at 128 and expression nesting at 32.
-  Pages shrink under memory pressure.
+  Pages shrink under memory pressure. At each multihop expansion, parallel edges to the same
+  next node use one branch slot and the lowest-cost continuation wins. On the final hop, a
+  known relationship type and destination ID allow a direct lookup in either direction.
   Ordinary single-hop queries, including relationship filters and projections, preserve cursors.
   JOIN and answer projection return `complete=true|false` plus `next_cursor`. Pass a nonterminal
   token back with CURSOR until `complete=true` / `next_cursor=*`; joined cursors preserve every
@@ -1710,8 +1712,11 @@ GRAPH_QUERY MATCH (<left>)<-[:<type|*>]-(<right>)     # incoming adjacency
   aggregation fails explicitly when its full input cannot fit the work/state bounds.
 - **SSD access and caching:** the executor streams adjacency trie prefixes and decodes one edge at
   a time. It does not materialize graph-wide property candidate sets. The existing `graph/idx/`
-  property index remains maintained for compatibility; WHERE filters are evaluated on the anchored
-  adjacency stream. Repeated expensive INCLUDE/EXCLUDE checks can memoize a yes/no result in the
+  property index remains maintained for compatibility. WHERE filters run on the anchored
+  adjacency stream. Two bounded in-memory tables reuse complete small neighbourhoods and edge
+  addresses across requests. They start empty on open, recheck current payloads and preserve
+  query budgets and cursor order. They operate independently of the learned association cache.
+  Repeated expensive INCLUDE/EXCLUDE checks can memoize a yes/no result in the
   existing hidden `\x07gc:q/` cache. A fixed 64-slot recent-history table gates admission: a first
   observation writes nothing, cheap checks stay uncached, and recurring expensive checks are
   sampled according to the existing class bias. Entries share graph-cache local/global ceilings,
@@ -1853,7 +1858,10 @@ SUCCESS,command=GRAPH_RECALL,…,payload=<base64>
 scored on shared neighbours (`context`) and shared id words (`lexical`), with the shared contexts
 listed as evidence. A shared neighbour counts more the fewer nodes it has around it, and half as much
 when the two reach it through different relations: being *born in* Italy and being *located in* Italy
-are not the same context.
+are different contexts. Additional shared relationship types in the same direction strengthen
+a match. The context score still requires a shared neighbour. Use `direction=out` for nodes that
+point to a common target, `direction=in` for nodes with a common source, or `direction=both`
+(the default) to compare both sides.
 
 ```text
 # cat:luna and cat:mia are both siamese and both live in Berlin; no edge joins them
@@ -2344,8 +2352,8 @@ Where the query language stops, and what to do about it:
 | "Is that certain?" | `… WHERE edge.weight >= 0.8` | `matches=0` means "nothing I'd assert", not "false" |
 | "…but only the ones where <condition>" | `GRAPH_QUERY … WHERE …` | `edge.props.<k>` predicates filter an anchored adjacency stream; `edge.weight >= n` filters by weight |
 | "Who is behind/above/downstream of X?" | `GRAPH_QUERY … HOPS 1..n RETURN paths` | bound with `BRANCH_LIMIT` + `COST_LIMIT`; `paths` is the compact form |
-| "Is X connected to Y at all?" | `GRAPH_QUERY MATCH (id='X')-[:*]->(id='Y') HOPS 1..n RETURN count` | `count` skips payload hydration entirely |
-| "How much do you know about X?" | `GRAPH_DEGREE id=X direction=both weighted=1` | one number, no edge reads |
+| "Is X connected to Y at all?" | `GRAPH_QUERY MATCH (id='X')-[:*]->(id='Y') HOPS 1..n RETURN count` | `count` checks matching edges without returning their payloads |
+| "How much do you know about X?" | `GRAPH_DEGREE id=X direction=both weighted=1` | adjacency count and sum of verified edge weights |
 | "What comes to mind around X, Y, Z?" (no known relation) | `GRAPH_RECALL seeds=X,Y,Z` | the associative path: free-text seeds allowed, every hit carries its evidence |
 | "What do X and Y have to do with each other?" | `GRAPH_RECALL seeds=X,Y min_sources=2` | only what both reach; sort the result by `novelty` for the non-obvious ones |
 | "What else is like X?" | `GRAPH_SIMILAR id=X` | same neighbours or same words — no edge between them required |

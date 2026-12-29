@@ -58,7 +58,7 @@ func (exec *graphQueryExecution) scan(prefix, cursor []byte, visit func(GraphEdg
 		if available := exec.plan.Budget - exec.work; available > 0 && available < n {
 			n = available
 		}
-		results, next, err := exec.db.PairScanWithOptions(prefix, n, cursor, true)
+		results, next, err := exec.db.graphAdjacencyPage(prefix, n, cursor)
 		if err != nil {
 			return nil, err
 		}
@@ -66,24 +66,11 @@ func (exec *graphQueryExecution) scan(prefix, cursor []byte, visit func(GraphEdg
 			if err := exec.spend(1); err != nil {
 				return nil, err
 			}
-			key, err := exec.db.readValuePayload(res.Key)
-			if err != nil {
-				return nil, err
-			}
-			edge, found, err := exec.db.graphGetEdgeByPairKey(key)
+			edge, found, err := exec.db.graphAdjacentEdge(res)
 			if err != nil {
 				return nil, err
 			}
 			if !found {
-				continue
-			}
-			// Un indice derivato può rimanere indietro durante una mutazione.
-			// La riga autorevole deve ancora descrivere questa esatta adiacenza.
-			adjacency := graphAdjOutPairKey(edge.From, edge.Type, edge.To, edge.Directed)
-			if bytes.HasPrefix(prefix, []byte(graphAdjInPrefix)) {
-				adjacency = graphAdjInPairKey(edge.To, edge.Type, edge.From, edge.Directed)
-			}
-			if !bytes.Equal(adjacency, res.Value) {
 				continue
 			}
 			more, err := visit(edge, res.Value)

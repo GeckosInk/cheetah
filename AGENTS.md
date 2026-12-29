@@ -377,8 +377,8 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   Explicit `@field` comparisons resolve both operands before predicate pushdown. Answer DISTINCT
   precedes paging, while exact aggregate expressions exhaust input independently of LIMIT or fail.
 - **Filtered graph pagination resumes after the last consumed adjacency row.**
-  `graphScanAdjacency` may fill its output partway through an internal trie page after earlier
-  rows were rejected. In that case its cursor is the last returned row's key, not the internal
+  After earlier rows were rejected, `graphVisitAdjacency` (used by `graphScanAdjacency`) may
+  fill its output partway through an internal trie page. In that case its cursor is the last returned row's key, not the internal
   page's end cursor: the latter silently skips matching edges. Regression:
   `TestGraphQueryFilteredPagination` in [`graph_test.go`](src/graph_test.go), both strides.
 - **The term index is derived, never authoritative.** `\x05gt:<token>/<node>` entries are rebuilt from
@@ -444,6 +444,11 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   with ties broken by id, a node's links are read and charged to `budget` once however many seeds
   reach it, and `GRAPH_SIMILAR` visits peers in sorted order. Never let map iteration decide who gets
   the last of the budget.
+- **Graph lookup tables cache addresses only.** An immutable neighbourhood or edge address is
+  valid for its full key and the observed `pairGeneration` of its first byte. Advance that counter
+  under `pairMutationMu` after any trie binding change, including raw pair commands. Payload edits
+  keep the binding, so always reread both payloads and validate the adjacency against the decoded
+  edge before following it. See [graph_lookup.go](src/graph_lookup.go).
 - **Decoded edges are memoised by their bytes.** `graphEdgeMemo` ([`graph.go`](src/graph.go), 16,384
   slots by absolute key) skips the JSON decode when the payload is byte-identical to the one it came
   from, so it needs no invalidation. The decoded `Props` map and `Confidence` pointer are therefore
@@ -1274,7 +1279,9 @@ plus a property index.
   `handleGraphEdgeSet`, `handleGraphEdgeSetBatch`, `handleGraphNeighbors`, `handleGraphDegree`,
   `handleGraphNeighborTypes`, `handleGraphQuery`; query plan `graphQueryPlan`,
   `executeGraphQueryMultiHop` (bounded HOPS + BRANCH_LIMIT + COST_LIMIT + BUDGET),
-  and property-index maintenance. The single-hop relational engine lives in `graph_query*.go`.
+  and property-index maintenance. Parallel edges to one next node consume one expansion
+  slot per state. The cheapest continuation wins. The final typed hop seeks a bound destination
+  directly. The single-hop relational engine lives in `graph_query*.go`.
   Re-writing an edge touches only what changed: `graphEnsurePairPayload` writes an adjacency or index
   row when it is missing or different, `graphDropStalePropertyIndexes` erases only the values the new
   record no longer has, and `graphEdgeMemo` keeps recently decoded edges.
@@ -1284,6 +1291,18 @@ plus a property index.
   intentionally rejected to keep execution index-backed. Reverse queries keep that anchor on the left
   and flip the arrow (`(id='x')<-[:t]-(*)`), which means **every direction-dependent branch must
   mirror both endpoints** — see [direction mirroring](#pitfall-graph-direction).
+
+#### [`src/graph_lookup.go`](src/graph_lookup.go)
+
+Per-database, lazily allocated, direct-mapped tables with atomic publication. `graphAdjacencyPage`
+keeps up to 4,096 complete neighbourhoods (including misses), each at most 64 rows and 4 KiB
+of key bytes. It resumes after the cursor by binary search. `graphEdgeKey` keeps up to 16,384
+edge names of up to 512 bytes and their absolute keys. Larger inputs use the trie. Admission
+pauses at 85% memory pressure. A changed binding invalidates its first-byte bucket. Collisions
+only evict. The tables start empty on reopen and are independent of learned associations.
+`graphAdjacentEdge` in [`graph.go`](src/graph.go) checks the exact incoming or outgoing key
+before queries, recall, neighbour reads, weighted sums and cascade deletion follow a reference.
+Page and row budgets still apply on hits. Degree counts include all adjacency rows.
 
 #### [`src/graph_query.go`](src/graph_query.go), [`src/graph_query_parse.go`](src/graph_query_parse.go), [`src/graph_query_expr.go`](src/graph_query_expr.go), [`src/graph_query_cache.go`](src/graph_query_cache.go)
 
@@ -1369,8 +1388,10 @@ next query.
   helpers `graphRecallTokens`/`graphRecallTokenSet`; weighted/fuzzy metadata lives
   in [`graph_term_index.go`](src/graph_term_index.go); scoring
   `graphRecallAffinity` (weight × confidence), `graphRecallNoisyOr`, `graphRecallNovelty`,
-  `graphRecallFanFactor` (hub damping), `graphSimilarContext` (rarity- and relation-aware overlap);
-  option
+  `graphRecallFanFactor` (hub damping), `graphSimilarContext` (rarity, direction and relation
+  overlap). Candidate discovery reverses direction at the shared peer and discounts mismatched
+  relations before the hydration cap. For context score s, two or more shared directed relation
+  types add s × (1 − s) × (intersection − 1)/(union − 1). Types alone give zero. Option
   parsing `graphParseRecallOptions`/`graphParseRecallExpansion`/`graphRecallResolveSynonymTypes`/
   `(*graphRecallOptions).applyTypeFilter`; seed resolution `graphResolveRecallSeeds`/
   `graphResolveRecallTerm`/`graphSynonymsOf`; traversal `graphRecallLinks`, `graphRecallSpread`,
@@ -1816,7 +1837,8 @@ Leveled logging with an in-memory ring buffer feeding `LOG_FLUSH`.
 
 Unit tests for the graph subsystem: edge lifecycle + query, parser rules, batch upsert (+
 continue-on-error), multi-hop bound/cost, filtered cursor pagination on both strides, property
-secondary index, and the three graph reducers.
+secondary index, and the three graph reducers. Lookup coverage includes cursor and budget parity,
+raw rebinding under concurrent reads, stale references, distinct branches and final-hop seeks.
 Includes the `assertCommandPrefix` / `decodePairReducePayloads` helpers reused for reducer assertions.
 
 #### [`src/graph_query_test.go`](src/graph_query_test.go)
@@ -1852,7 +1874,8 @@ Associative recall: multi-seed convergence and the `min_sources=2` view, novelty
 two-seed node beats a one-seed node at the same distance), free-text seeds resolved lexically and
 through alias edges (and `expand=exact` turning both off), the precision gate against declared edge
 confidence (`precision=probable` = 0.75, like `edge.confidence`), `GRAPH_SIMILAR` on shared neighbours
-vs shared words, the term-index lifecycle (auto-maintained, label removal, node delete,
+vs shared words, directional candidate discovery and relation profiles, the term-index lifecycle
+(auto-maintained, label removal, node delete,
 `CHEETAH_GRAPH_TERM_INDEX=0` + rebuild + drop), complete node-reference preserve/clear/index behavior,
 bounded recall hydration of node references plus episodic `edge.props.src` payloads, and budget
 exhaustion answering `truncated=1` on one line. Provides `newRecallTestDB`, `seedRecallGraph`,
@@ -1941,7 +1964,9 @@ an import interrupted between its two renames, closing during an export, and the
 Speed *and* relevance of the graph, gated by `CHEETAHDB_GRAPH_BENCH=1`: loads the WebNLG training
 triples, then scores context completion, free-text seeds, learned shortcuts and `GRAPH_SIMILAR` against
 held-out entries (recall@k, nDCG, MRR), plus a synthetic power-law graph with hubs for load rate and
-latency. Run it before and after any change to recall scoring.
+latency. `TestGraphSimilarHeldOutFacts` hides one seeded fact per eligible training subject
+before loading and counts subjects whose top ten peers have that exact predicate and object.
+Run both before and after changes to graph ranking.
 
 #### [`src/pair_scan_test.go`](src/pair_scan_test.go)
 
@@ -2347,8 +2372,10 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   comparisons, resumable joined bindings with completion, aliased/global-distinct answer selection
   and exact arbitrary-field COUNT/MIN/MAX support later RDF conversion. RDF typed semantics remain
   client work. Streaming and global work/group/output/distinct bounds keep execution bounded; repeated expensive relationship checks reuse
-  the usage-aged association cache. See the `graph_query*.go` source reference and README grammar.
-- **Owners:** [`graph.go`](src/graph.go), `graph_query*.go`. **Tests:**
+  the usage-aged association cache. Bounded in-memory lookup tables reuse small neighbourhoods
+  and edge addresses. Multihop expansion spends its branch limit on distinct next nodes.
+  See the `graph_query*.go` source reference and README grammar.
+- **Owners:** [`graph.go`](src/graph.go), [`graph_lookup.go`](src/graph_lookup.go), `graph_query*.go`. **Tests:**
   [`graph_test.go`](src/graph_test.go), [`graph_query_test.go`](src/graph_query_test.go).
 - **Constraints:** left node ID-anchored; reserved `\x01..\x04` + `graph/idx/` prefixes; a reverse
   `<-[:t]-` pattern anchors on the left node and reads the `adj/in` index.
@@ -2372,7 +2399,8 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   Responses expose `decay`, `cache_decay`, `decay_relations`, and `decay_profile`.
   `GRAPH_SIMILAR id=<node>` answers "what else is like this" from shared neighbours (distributional)
   and shared id words (lexical); a shared neighbour weighs `1/ln(e+degree)`, half that when the
-  relation differs. `GRAPH_TERM_INDEX action=stats|rebuild|drop` maintains the index.
+  relation differs. Direction applies to both compared nodes, and additional shared directed
+  relation types strengthen the context score. `GRAPH_TERM_INDEX action=stats|rebuild|drop` maintains the index.
 - **Owners:** [`graph_recall.go`](src/graph_recall.go), [`graph_decay.go`](src/graph_decay.go),
   [`graph_term_index.go`](src/graph_term_index.go); node-write hooks in
   [`graph.go`](src/graph.go) (`handleGraphNodeSet`, `graphEnsureNode`) and in
@@ -2703,9 +2731,9 @@ plus the two front-end handlers. There is no generated API manifest.
 | `PAIR_SET(_HIDDEN)`, `PAIR_GET` | [`commands.go`](src/commands.go) |
 | `PAIR_SCAN`, `PAIR_SUMMARY` | [`database.go`](src/database.go) (`PairScanWithOptions`, `PairSummaryWithOptions`) |
 | `PAIR_REDUCE` | [`database.go`](src/database.go) + [`reducers.go`](src/reducers.go); its async forms go through [`jobs.go`](src/jobs.go) |
-| `GRAPH_NODE_*`, `GRAPH_EDGE_*`, `GRAPH_NEIGHBORS`, `GRAPH_DEGREE`, `GRAPH_NEIGHBOR_TYPES`, `GRAPH_QUERY` | [`graph.go`](src/graph.go), [`graph_query.go`](src/graph_query.go), [`graph_query_parse.go`](src/graph_query_parse.go), [`graph_query_expr.go`](src/graph_query_expr.go), [`graph_query_cache.go`](src/graph_query_cache.go), [`graph_query_cursor.go`](src/graph_query_cursor.go), [`graph_query_bindings.go`](src/graph_query_bindings.go), [`graph_query_select.go`](src/graph_query_select.go) |
+| `GRAPH_NODE_*`, `GRAPH_EDGE_*`, `GRAPH_NEIGHBORS`, `GRAPH_DEGREE`, `GRAPH_NEIGHBOR_TYPES`, `GRAPH_QUERY` | [`graph.go`](src/graph.go), [`graph_lookup.go`](src/graph_lookup.go), [`graph_query.go`](src/graph_query.go), [`graph_query_parse.go`](src/graph_query_parse.go), [`graph_query_expr.go`](src/graph_query_expr.go), [`graph_query_cache.go`](src/graph_query_cache.go), [`graph_query_cursor.go`](src/graph_query_cursor.go), [`graph_query_bindings.go`](src/graph_query_bindings.go), [`graph_query_select.go`](src/graph_query_select.go) |
 | `GRAPH_AMBIGUITY_SET/GET/RESOLVE` | [`graph_uncertainty.go`](src/graph_uncertainty.go) |
-| `GRAPH_RECALL` (including bounded complete references, adaptive decay, and the shared sync/job execution path), `GRAPH_SIMILAR`, `GRAPH_TERM_INDEX` | [`graph_recall.go`](src/graph_recall.go), [`graph_decay.go`](src/graph_decay.go), [`graph_term_index.go`](src/graph_term_index.go), [`micro_job.go`](src/micro_job.go) |
+| `GRAPH_RECALL` (including bounded complete references, adaptive decay, and the shared sync/job execution path), `GRAPH_SIMILAR`, `GRAPH_TERM_INDEX` | [`graph_recall.go`](src/graph_recall.go), [`graph_lookup.go`](src/graph_lookup.go), [`graph_decay.go`](src/graph_decay.go), [`graph_term_index.go`](src/graph_term_index.go), [`micro_job.go`](src/micro_job.go) |
 | `GRAPH_CACHE stats/config/get/links/common/put/prune`, `DEL graph_cache` | [`micro_graph_cache.go`](src/micro_graph_cache.go), [`graph_cache.go`](src/graph_cache.go), [`graph_cache_budget.go`](src/graph_cache_budget.go), [`engine.go`](src/engine.go) |
 | `GRAPH_WORDS learn/get/stats/compare`, `DEL graph_words` | [`micro_graph_words.go`](src/micro_graph_words.go), [`graph_words.go`](src/graph_words.go) |
 | `PREDICT_*` | [`prediction_table.go`](src/prediction_table.go), [`prediction_manager.go`](src/prediction_manager.go), [`jobs.go`](src/jobs.go) |
@@ -2932,6 +2960,8 @@ seen in old docs are **client-side**; the server does not read them.
 | Repeated shutdown: `Database.Close` / `Engine.Close` are idempotent | [`TestDatabaseCloseIsIdempotent`](src/lifecycle_test.go), [`TestEngineCloseIsIdempotent`](src/lifecycle_test.go) |
 | Throughput / concurrency under load | [`TestCheetahDBBenchmark`](src/benchmark_test.go) (gated by `CHEETAHDB_BENCH=1`) |
 | Per-command latency/allocations and parallel read scaling | [`BenchmarkCommandMix`, `BenchmarkCommandMixParallel`](src/command_perf_bench_test.go) (`-bench`) |
+| Graph lookup validity, cursor/budget parity and concurrent rebinding | [`TestGraphLookupTracksMutations`, `TestGraphLookupPageParity`, `TestGraphLookupConcurrentRebinding`](src/graph_test.go) |
+| Distinct multihop expansions and direct final-hop lookup | [`TestGraphMultiHopFindsDistinctBranchesAndBoundTarget`](src/graph_test.go) |
 | Graph edge lifecycle + query | [`TestGraphEdgeLifecycleAndQuery`](src/graph_test.go) |
 | Batched node reads (`GRAPH_NODE_GET ids=`: order, repeats, missing ids, 256-id cap) | [`TestGraphNodeGetBatch`](src/graph_test.go) |
 | `GRAPH_QUERY` parser rules | [`TestParseGraphQueryRules`](src/graph_test.go), [`TestGraphQueryRelationalParserRejectsUnboundedOrMalformedPlans`](src/graph_query_test.go) |
@@ -2947,9 +2977,10 @@ seen in old docs are **client-side**; the server does not read them.
 | Multi-seed convergence outranks single-seed neighbours; `min_sources=2` keeps only bridges | [`TestGraphRecallConvergenceAcrossSeeds`](src/graph_recall_test.go) |
 | Novelty prefers a distant multi-seed node over a near single-seed one | [`TestGraphRecallNoveltyPrefersDistantConvergence`](src/graph_recall_test.go) |
 | Hubs are damped only when passed through; a budget keeps the strongest paths; a sentence resolves to the entity it names | [`TestGraphRecallDampsActivationThroughHubs`, `TestGraphRecallSpendsItsBudgetOnTheStrongestPaths`, `TestGraphRecallResolvesEntitiesInsideAPhrase`](src/graph_recall_test.go) |
+| Directional similarity and shared relation profiles | [`TestGraphSimilarDirectionalPeers`, `TestGraphSimilarRelationProfile`](src/graph_recall_test.go) |
 | Similarity weighs relation and rarity | [`TestGraphSimilarWeighsRelationAndRarity`](src/graph_recall_test.go) |
 | An edge update rewrites only changed property indexes and reads back current | [`TestGraphEdgeUpdateKeepsIndexesAndReadsCurrent`](src/graph_recall_test.go) |
-| Recall relevance on held-out data, load rate and latency | [`TestGraphQualityBenchmark`](src/graph_quality_bench_test.go) (`CHEETAHDB_GRAPH_BENCH=1`) |
+| Recall relevance on held-out data, load rate and latency | [`TestGraphQualityBenchmark`, `TestGraphSimilarHeldOutFacts`](src/graph_quality_bench_test.go) (`CHEETAHDB_GRAPH_BENCH=1`) |
 | Free-text seeds resolve lexically + through alias edges; `expand=exact` disables both | [`TestGraphRecallResolvesLexicalTermsAndSynonyms`](src/graph_recall_test.go) |
 | Learned words lead to the same context from any language; ambiguity lowers the association; phrases | [`TestGraphWordsLeadToTheSameContextInAnyLanguage`, `TestGraphWordsAmbiguityLowersTheAssociation`, `TestGraphWordsPhrases`](src/graph_words_test.go) |
 | Untaught senses weaken an association; a word the graph says leans less on its stand-ins; comparing texts | [`TestGraphWordsOtherSensesWeakenAnAssociation`, `TestGraphWordsAlreadySaidByTheGraphLeanLessOnSynonyms`, `TestGraphWordsCompareTexts`, `TestGraphWordsCompareRefusesBadInput`](src/graph_words_test.go) |

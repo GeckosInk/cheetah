@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -649,4 +652,166 @@ func TestGraphQueryFilteredPagination(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGraphLookupTracksMutations(t *testing.T) {
+	for _, stride := range []int{1, 2} {
+		t.Run(fmt.Sprint(stride), func(t *testing.T) {
+			db := newAdaptiveTestDB(t, stride, true, 4096)
+			const set = "GRAPH_EDGE_SET from=a to=b type=r weight="
+			const query = "GRAPH_QUERY MATCH (id='b')<-[:r]-(*) RETURN edges CACHE off"
+			check := func(weight float64) {
+				t.Helper()
+				for _, cmd := range []string{query, "GRAPH_NEIGHBORS id=a type=r"} {
+					var edges []GraphEdgeRecord
+					decodePayloadField(t, assertCommandPrefix(t, db, cmd, "SUCCESS"), &edges)
+					if weight == 0 && len(edges) == 0 {
+						continue
+					}
+					if len(edges) != 1 || edges[0].Weight != weight || edges[0].From != "a" || edges[0].To != "b" {
+						t.Fatalf("%s: expected weight %g, got %+v", cmd, weight, edges)
+					}
+				}
+			}
+			check(0)
+			assertCommandPrefix(t, db, set+"1", "SUCCESS")
+			check(1)
+			check(1)
+			assertCommandPrefix(t, db, set+"0.125", "SUCCESS")
+			check(0.125)
+			// Una chiave assoluta ancora leggibile non basta dopo PAIR_DEL.
+			name := graphEdgePairKey("a", "b", "r", true)
+			key, err := db.getPairValue(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.PairDel(name); err != nil {
+				t.Fatal(err)
+			}
+			check(0)
+			if _, err := db.PairSet(name, key); err != nil {
+				t.Fatal(err)
+			}
+			check(0.125)
+			assertCommandPrefix(t, db, "GRAPH_EDGE_DEL from=a to=b type=r", "SUCCESS")
+			check(0)
+			assertCommandPrefix(t, db, set+"2", "SUCCESS")
+			check(2)
+
+			// EDIT dei puntatori senza modifiche al trie. L'arco estraneo
+			// non deve entrare nella recall né essere rimosso da cascade.
+			assertCommandPrefix(t, db, "GRAPH_EDGE_SET from=x to=y type=r", "SUCCESS")
+			check(2)
+			for _, adj := range [][]byte{graphAdjOutPairKey("a", "r", "b", true), graphAdjInPairKey("b", "r", "a", true)} {
+				if _, err := db.upsertPairPayload(adj, graphEdgePairKey("x", "y", "r", true), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(0)
+			links, err := db.graphRecallLinks("a", &graphRecallOptions{Direction: "both", BranchLimit: 4})
+			if err != nil || len(links) != 0 {
+				t.Fatalf("stale recall links: %v %v", links, err)
+			}
+			assertCommandPrefix(t, db, "GRAPH_NODE_DEL id=a cascade=1", "SUCCESS")
+			assertCommandPrefix(t, db, "GRAPH_EDGE_GET from=x to=y type=r", "SUCCESS")
+		})
+	}
+}
+
+func TestGraphLookupPageParity(t *testing.T) {
+	for _, stride := range []int{1, 2} {
+		t.Run(fmt.Sprint(stride), func(t *testing.T) {
+			db := newAdaptiveTestDB(t, stride, true, 4096)
+			prefix := graphAdjOutScanPrefix("hub", "")
+			for i := 0; i < 9; i++ {
+				assertCommandPrefix(t, db, fmt.Sprintf("GRAPH_EDGE_SET from=hub to=p%d type=r", i), "SUCCESS")
+			}
+			for _, limit := range []int{2, 128, 1, 3, 5, 9} {
+				var cursor []byte
+				for {
+					want, next, err := db.PairScanWithOptions(prefix, limit, cursor, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, after, err := db.graphAdjacencyPage(prefix, limit, cursor)
+					if err != nil || !reflect.DeepEqual(got, want) || !bytes.Equal(after, next) {
+						t.Fatalf("limit %d cursor %q: %v %q %v, want %v %q", limit, cursor, got, after, err, want, next)
+					}
+					if len(next) == 0 {
+						break
+					}
+					cursor = next
+				}
+			}
+			if _, err := db.ExecuteCommand("GRAPH_QUERY MATCH (id='hub')-[:*]->(*) RETURN COUNT(*) BUDGET 4"); err == nil || err.Error() != "graph_query_budget_exceeded" {
+				t.Fatalf("warm lookup bypassed budget: %v", err)
+			}
+		})
+	}
+}
+
+func TestGraphMultiHopFindsDistinctBranchesAndBoundTarget(t *testing.T) {
+	for _, stride := range []int{1, 2} {
+		t.Run(fmt.Sprint(stride), func(t *testing.T) {
+			db := newAdaptiveTestDB(t, stride, true, 4096)
+			for _, spec := range []string{
+				"from=a to=dead type=r weight=3",
+				"from=a to=dead type=s weight=2",
+				"from=a to=hub type=r",
+				"from=hub to=z type=r",
+				"from=z to=hub type=r",
+				"from=hub to=a type=r",
+			} {
+				assertCommandPrefix(t, db, "GRAPH_EDGE_SET "+spec, "SUCCESS")
+			}
+			assertCommandPrefix(t, db, "GRAPH_QUERY MATCH (id='a')-[:*]->(id='z') HOPS 2 BRANCH_LIMIT 2 RETURN count", "SUCCESS,return=count,matches=1")
+			// Entrambi i versi devono cercare il terminale direttamente
+			// anche se il primo vicino del nodo intermedio esaurirebbe il budget.
+			for i := 0; i < 20; i++ {
+				for _, spec := range []string{"from=hub to=b%d", "from=b%d to=hub"} {
+					assertCommandPrefix(t, db, "GRAPH_EDGE_SET "+fmt.Sprintf(spec, i)+" type=r", "SUCCESS")
+				}
+			}
+			for _, pattern := range []string{"-[:r]->", "<-[:r]-"} {
+				assertCommandPrefix(t, db, "GRAPH_QUERY MATCH (id='a')"+pattern+"(id='z') HOPS 2 BUDGET 8 RETURN count", "SUCCESS,return=count,matches=1")
+			}
+		})
+	}
+}
+
+func TestGraphLookupConcurrentRebinding(t *testing.T) {
+	db := newAdaptiveTestDB(t, 2, true, 4096)
+	assertCommandPrefix(t, db, "GRAPH_EDGE_SET from=a to=b type=r", "SUCCESS")
+	adj := graphAdjOutPairKey("a", "r", "b", true)
+	key, err := db.getPairValue(adj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const query = "GRAPH_QUERY MATCH (id='a')-[:r]->(*) RETURN count CACHE off"
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				response, err := db.ExecuteCommand(query)
+				if err != nil || !strings.HasPrefix(response, "SUCCESS") {
+					t.Errorf("query during rebind: %s %v", response, err)
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := db.PairDel(adj); err != nil {
+			t.Fatal(err)
+		}
+		assertCommandPrefix(t, db, query, "SUCCESS,return=count,matches=0")
+		if _, err := db.PairSetHidden(adj, key); err != nil {
+			t.Fatal(err)
+		}
+		assertCommandPrefix(t, db, query, "SUCCESS,return=count,matches=1")
+	}
+	wg.Wait()
+	assertCommandPrefix(t, db, query, "SUCCESS,return=count,matches=1")
 }

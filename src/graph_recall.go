@@ -867,13 +867,6 @@ func graphRecallAffinity(edge *GraphEdgeRecord) float64 {
 }
 
 func (db *Database) graphRecallLinks(nodeID string, opts *graphRecallOptions) ([]graphRecallLink, error) {
-	var filter func(*GraphEdgeRecord) bool
-	if len(opts.TypeFilter) > 0 {
-		filter = func(edge *GraphEdgeRecord) bool {
-			_, ok := opts.TypeFilter[edge.Type]
-			return ok
-		}
-	}
 	links := make([]graphRecallLink, 0, min(opts.BranchLimit, graphAdjacencyInitialCap))
 	seen := make(map[string]struct{}, min(opts.BranchLimit, graphAdjacencyInitialCap))
 	collect := func(direction string, edgeType string) error {
@@ -883,26 +876,26 @@ func (db *Database) graphRecallLinks(nodeID string, opts *graphRecallOptions) ([
 		} else {
 			prefix = graphAdjInScanPrefix(nodeID, edgeType)
 		}
-		edges, _, err := db.graphScanAdjacency(prefix, opts.BranchLimit, nil, filter)
-		if err != nil {
-			return err
-		}
-		for i := range edges {
-			edge := edges[i]
+		_, err := db.graphVisitAdjacency(prefix, opts.BranchLimit, nil, func(edge GraphEdgeRecord) bool {
+			if len(opts.TypeFilter) > 0 {
+				if _, ok := opts.TypeFilter[edge.Type]; !ok {
+					return false
+				}
+			}
 			if _, ok := seen[edge.ID]; ok {
-				continue
+				return true
 			}
 			seen[edge.ID] = struct{}{}
 			peer := edge.To
 			if direction == "in" {
 				peer = edge.From
 			}
-			if peer == "" || peer == nodeID {
-				continue
+			if peer != "" && peer != nodeID {
+				links = append(links, graphRecallLink{Edge: edge, Peer: peer, Direction: direction})
 			}
-			links = append(links, graphRecallLink{Edge: edge, Peer: peer, Direction: direction})
-		}
-		return nil
+			return true
+		})
+		return err
 	}
 
 	directions := []string{opts.Direction}
@@ -1248,23 +1241,20 @@ func (db *Database) graphSynonymsOf(nodeID string, opts *graphRecallOptions) ([]
 			} else {
 				prefix = graphAdjInScanPrefix(nodeID, edgeType)
 			}
-			edges, _, err := db.graphScanAdjacency(prefix, opts.SeedLimit, nil, nil)
+			_, err := db.graphVisitAdjacency(prefix, opts.SeedLimit, nil, func(edge GraphEdgeRecord) bool {
+				peer := edge.To
+				if direction == "in" {
+					peer = edge.From
+				}
+				if peer != "" && peer != nodeID {
+					if affinity := graphRecallAffinity(&edge); affinity > best[peer] {
+						best[peer] = affinity
+					}
+				}
+				return true
+			})
 			if err != nil {
 				return nil, err
-			}
-			for i := range edges {
-				peer := edges[i].To
-				if direction == "in" {
-					peer = edges[i].From
-				}
-				if peer == "" || peer == nodeID {
-					continue
-				}
-				// Un sinonimo escluso o debole non deve diventare un seme
-				// certo: usa la stessa affinità della diffusione ordinaria.
-				if affinity := graphRecallAffinity(&edges[i]); affinity > best[peer] {
-					best[peer] = affinity
-				}
 			}
 		}
 	}
@@ -2150,14 +2140,27 @@ type graphSimilarContext struct {
 	peers     []string // in ordine, così il budget taglia sempre negli stessi punti
 	weights   map[string]float64
 	relations map[string]map[graphSimilarRelation]struct{}
+	profile   map[graphSimilarRelation]struct{}
 }
 
 type graphSimilarRelation struct{ direction, edgeType string }
+
+func graphReverseDirection(direction string) string {
+	switch direction {
+	case "in":
+		return "out"
+	case "out":
+		return "in"
+	default:
+		return direction
+	}
+}
 
 func newGraphSimilarContext(links []graphRecallLink) *graphSimilarContext {
 	context := &graphSimilarContext{
 		weights:   make(map[string]float64, len(links)),
 		relations: make(map[string]map[graphSimilarRelation]struct{}, len(links)),
+		profile:   make(map[graphSimilarRelation]struct{}),
 	}
 	for i := range links {
 		link := &links[i]
@@ -2168,7 +2171,9 @@ func newGraphSimilarContext(links []graphRecallLink) *graphSimilarContext {
 			context.peers = append(context.peers, link.Peer)
 			context.weights[link.Peer] = 1
 		}
-		relations[graphSimilarRelation{link.Direction, link.Edge.Type}] = struct{}{}
+		rel := graphSimilarRelation{link.Direction, link.Edge.Type}
+		relations[rel] = struct{}{}
+		context.profile[rel] = struct{}{}
 	}
 	sort.Strings(context.peers)
 	return context
@@ -2192,12 +2197,17 @@ func (context *graphSimilarContext) similarity(links []graphRecallLink) float64 
 	)
 	peers := make(map[string]int, len(links))
 	common := 0
+	profile := make(map[graphSimilarRelation]struct{})
 	for i := range links {
 		link := &links[i]
+		rel := graphSimilarRelation{link.Direction, link.Edge.Type}
+		if len(context.profile) > 1 {
+			profile[rel] = struct{}{}
+		}
 		state := otherRelation
 		relations, ok := context.relations[link.Peer]
 		if ok {
-			if _, same := relations[graphSimilarRelation{link.Direction, link.Edge.Type}]; same {
+			if _, same := relations[rel]; same {
 				state = sameRelation
 			}
 		}
@@ -2223,7 +2233,22 @@ func (context *graphSimilarContext) similarity(links []graphRecallLink) float64 
 	// Dei vicini che ha solo l'altro nodo non si conosce il grado: pesano
 	// quanto la media di quelli noti.
 	average := total / float64(len(context.peers))
-	return graphRecallClamp01(shared / (total + average*float64(len(peers)-common)))
+	score := graphRecallClamp01(shared / (total + average*float64(len(peers)-common)))
+	// La prima relazione conta già nel vicino comune. Altri tipi nello
+	// stesso verso rafforzano la somiglianza in proporzione al loro Jaccard.
+	// Senza vicini condivisi il profilo da solo non dà alcun punteggio.
+	overlap := 0
+	for rel := range profile {
+		if _, ok := context.profile[rel]; ok {
+			overlap++
+		}
+	}
+	if overlap > 1 {
+		union := len(context.profile) + len(profile) - overlap
+		support := float64(overlap-1) / float64(union-1)
+		score += score * (1 - score) * support
+	}
+	return score
 }
 
 func (db *Database) graphSimilarMatches(
@@ -2247,31 +2272,44 @@ func (db *Database) graphSimilarMatches(
 		}
 		budget -= len(baseLinks) + 1
 		base = newGraphSimilarContext(baseLinks)
+		// A -> P <- B: per trovare chi punta allo stesso vicino si
+		// torna indietro da P. Per confrontare B si usa il verso di A.
+		reverse := *opts
+		reverse.Direction = graphReverseDirection(opts.Direction)
 		for _, peer := range base.peers {
 			if budget <= 0 {
 				truncated = true
 				break
 			}
-			peerLinks, err := db.graphRecallLinks(peer, opts)
+			peerLinks, err := db.graphRecallLinks(peer, &reverse)
 			if err != nil {
 				return nil, false, err
 			}
 			budget -= len(peerLinks) + 1
 			weight := graphSimilarPeerWeight(len(peerLinks))
 			base.weights[peer] = weight
-			// Due archi diversi verso lo stesso nodo restano un contesto solo.
-			reached := make(map[string]struct{}, len(peerLinks))
+			// Anche prima del taglio dei candidati conta la relazione
+			// migliore per ciascun vicino, una sola volta.
+			reached := make(map[string]bool, len(peerLinks))
 			for i := range peerLinks {
-				candidate := peerLinks[i].Peer
-				if _, ok := reached[candidate]; ok || candidate == nodeID {
+				link := &peerLinks[i]
+				if link.Peer == nodeID {
 					continue
 				}
-				reached[candidate] = struct{}{}
+				rel := graphSimilarRelation{graphReverseDirection(link.Direction), link.Edge.Type}
+				_, same := base.relations[peer][rel]
+				reached[link.Peer] = reached[link.Peer] || same
+			}
+			for candidate, same := range reached {
 				candidates[candidate] = struct{}{}
 				// Il conteggio dei contesti condivisi serve per intero, l'elenco
 				// solo come campione da mostrare.
 				sharedCounts[candidate]++
-				sharedWeights[candidate] += weight
+				if same {
+					sharedWeights[candidate] += weight
+				} else {
+					sharedWeights[candidate] += weight * graphSimilarOtherRelation
+				}
 				if len(shared[candidate]) < graphSimilarSharedSample {
 					shared[candidate] = append(shared[candidate], peer)
 				}
