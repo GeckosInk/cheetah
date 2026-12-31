@@ -659,9 +659,13 @@ def decode_response(
             continue
         # ``value=`` is READ's raw payload: it left as bytes and goes back to
         # the line as bytes, unescaped, exactly as the text protocol delivers
-        # it.
+        # it: UTF-8 like every line of a text socket, or one character per byte
+        # when the payload is not text. The untouched bytes stay in ``values``.
         if key == "value" and isinstance(value, (bytes, bytearray)):
-            text = bytes(value).decode("latin1")
+            try:
+                text = bytes(value).decode("utf-8")
+            except UnicodeDecodeError:
+                text = bytes(value).decode("latin1")
         if key:
             result.fields[key] = text
             result.values[key] = value

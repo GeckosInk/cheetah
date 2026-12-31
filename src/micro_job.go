@@ -263,7 +263,7 @@ func preparePairReduceJob(db *Database, args string) (jobTask, microResponse, er
 	if strings.TrimSpace(args) == "" {
 		return jobTask{}, microFail("pair_reduce_requires_args"), nil
 	}
-	mode, prefix, limit, cursor, includeHidden, errResp, parseErr := parsePairReduceArgs(strings.Fields(args))
+	mode, prefix, limit, cursor, includeHidden, errResp, parseErr := parsePairReduceArgs(protocolFields(args))
 	if errResp != "" {
 		return jobTask{}, microRawError(errResp), nil
 	}

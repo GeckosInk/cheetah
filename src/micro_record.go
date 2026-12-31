@@ -452,11 +452,11 @@ func (db *Database) microRecordIndex(args microArgs) (microResponse, error) {
 		return microSilent(), err
 	}
 	schema := table.Schema()
-	field := schema.fieldByName(strings.ToLower(strings.TrimSpace(fieldName)))
+	field := schema.fieldByName(recordFieldKey(fieldName))
 	indexed := field != nil && field.Indexed
 	return microOK(
 		mf("table", table.name),
-		mf("field", strings.ToLower(strings.TrimSpace(fieldName))),
+		mf("field", recordFieldKey(fieldName)),
 		mf("action", action),
 		mfi("changed", boolToInt(changed)),
 		mfi("indexed", boolToInt(indexed)),

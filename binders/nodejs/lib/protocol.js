@@ -27,6 +27,59 @@ const RESERVED_CONTROL_PREFIXES = Object.freeze([0x01, 0x02, 0x03, 0x04, 0x05, 0
 /** Reserved textual namespaces (graph.go → `graph/idx/`). */
 const RESERVED_TEXT_PREFIXES = Object.freeze(['graph/', 'idx/']);
 
+/** UTF-8 text → the latin1 spelling that puts those exact bytes on the wire. */
+function toWire(text) {
+    return Buffer.from(String(text), 'utf8').toString('latin1');
+}
+
+/** The inverse: latin1 wire text → the UTF-8 string it encodes. */
+function fromWire(text) {
+    return Buffer.from(String(text), 'latin1').toString('utf8');
+}
+
+const NON_ASCII = /[^\x00-\x7f]/;
+const BEYOND_LATIN1 = /[^\x00-\xff]/;
+
+/** True when wire text spells valid UTF-8, i.e. when `fromWire` loses nothing. */
+function isTextWire(wire) {
+    return !NON_ASCII.test(wire) || (!BEYOND_LATIN1.test(wire) && toWire(fromWire(wire)) === wire);
+}
+
+/**
+ * Commands whose argument is a raw payload. A caller spells those bytes itself
+ * (`toWire`), so they must not be encoded a second time.
+ */
+const PAYLOAD_COMMAND = /^(?:INSERT(?::\d+)?|EDIT) /i;
+
+/**
+ * A command line as it leaves the socket: one latin1 code unit per byte.
+ *
+ * Every command but the two payload ones carries text — ids, labels, words,
+ * clauses — and text is UTF-8 on this protocol. Writing a JavaScript string to a
+ * latin1 socket instead sent `ì` as the single byte EC, which is not UTF-8, and
+ * cut a character above U+00FF to its low byte: `東` became `q`, and `Ċ` became a
+ * newline that ended the command early.
+ */
+function wireLine(line) {
+    const text = String(line);
+    if (!NON_ASCII.test(text)) return text;
+    if (PAYLOAD_COMMAND.test(text) && !BEYOND_LATIN1.test(text)) return text;
+    return toWire(text);
+}
+
+/**
+ * The bytes of a key or prefix given as a string. A key string is a *byte*
+ * string, one code unit per byte, which is also how `parseItems` hands keys back.
+ * A string that cannot be one (any character above U+00FF) is text, so UTF-8;
+ * truncating it made distinct keys collide. For accented text shared with other
+ * clients pass `toWire(text)` or a Buffer.
+ */
+function argumentBytes(value) {
+    if (Buffer.isBuffer(value)) return value;
+    const text = String(value);
+    return Buffer.from(text, BEYOND_LATIN1.test(text) ? 'utf8' : 'latin1');
+}
+
 /**
  * True when `input` can travel as a bare positional argument. Cheetah splits
  * command arguments on whitespace and decodes a leading `x` as hex
@@ -48,9 +101,14 @@ function isBareSafeArgument(bytes) {
  * unambiguous, `x<HEX>` otherwise. Always round-trips.
  */
 function encodeArgument(value) {
-    const bytes = Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'latin1');
+    const bytes = argumentBytes(value);
     if (isBareSafeArgument(bytes)) return bytes.toString('latin1');
     return `x${bytes.toString('hex')}`;
+}
+
+/** `encodeArgument` for text (a word, a field value): always UTF-8. */
+function encodeTextArgument(value) {
+    return encodeArgument(Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8'));
 }
 
 /**
@@ -59,7 +117,7 @@ function encodeArgument(value) {
  * normally hold this by construction; this is the assertion that keeps it true.
  */
 function assertUnreservedKey(key) {
-    const bytes = Buffer.isBuffer(key) ? key : Buffer.from(String(key), 'latin1');
+    const bytes = argumentBytes(key);
     if (bytes.length === 0) throw new Error('cheetah key must not be empty');
     if (RESERVED_CONTROL_PREFIXES.includes(bytes[0])) {
         throw new Error(`cheetah key uses a reserved control-byte prefix: 0x${bytes[0].toString(16)}`);
@@ -124,8 +182,14 @@ function buildKeyValueCommand(command, fields) {
  *
  * `fields` is a plain object of the `key=value` tokens; `flags` collects bare
  * tokens such as the `pair_set` in `SUCCESS,pair_set`.
+ *
+ * The line is wire text, so fields, flags and the error reason are decoded from
+ * UTF-8. `value=` is not: it is a payload, bytes the caller may want as such
+ * (`fromWire` reads it as text). Pass `{ wire: false }` for a line that is
+ * already text, like the ones inside a `BATCH` payload.
  */
-function parseResponse(line) {
+function parseResponse(line, { wire = true } = {}) {
+    const decode = (text) => (wire && NON_ASCII.test(text) && isTextWire(text) ? fromWire(text) : text);
     const raw = typeof line === 'string' ? line.replace(/\r?\n$/, '') : '';
     const firstComma = raw.indexOf(',');
     const status = (firstComma === -1 ? raw : raw.slice(0, firstComma)).trim();
@@ -143,7 +207,7 @@ function parseResponse(line) {
 
     if (status === 'ERROR') {
         // The reason runs to end of line: it may contain commas and spaces.
-        result.error = rest;
+        result.error = decode(rest);
         return result;
     }
 
@@ -153,7 +217,7 @@ function parseResponse(line) {
         const token = nextComma === -1 ? rest.slice(cursor) : rest.slice(cursor, nextComma);
         const equals = token.indexOf('=');
         if (equals === -1) {
-            if (token !== '') result.flags.push(token);
+            if (token !== '') result.flags.push(decode(token));
         } else {
             const key = token.slice(0, equals);
             if (key === 'value') {
@@ -162,7 +226,7 @@ function parseResponse(line) {
                 result.fields.value = rest.slice(cursor + equals + 1);
                 break;
             }
-            result.fields[key] = token.slice(equals + 1);
+            result.fields[decode(key)] = decode(token.slice(equals + 1));
         }
         if (nextComma === -1) break;
         cursor = nextComma + 1;
@@ -256,6 +320,7 @@ module.exports = {
     RESERVED_CONTROL_PREFIXES,
     RESERVED_TEXT_PREFIXES,
     RawArgument,
+    argumentBytes,
     assertUnreservedKey,
     // Historical spelling kept because callers embed it in their own key
     // assertions; it is the same check.
@@ -266,11 +331,16 @@ module.exports = {
     decodeItemPayload,
     decodePayload,
     encodeArgument,
+    encodeTextArgument,
+    fromWire,
     isBareSafeArgument,
+    isTextWire,
     numericField,
     parseBranches,
     parseCursor,
     parseItems,
     parseResponse,
     rawArgument,
+    toWire,
+    wireLine,
 };

@@ -28,7 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -110,15 +110,10 @@ var graphRecallSynonymTypeNames = []string{
 // graphRecallTokens spezza un id o una label nelle sue parole, in minuscolo e
 // senza duplicati: `concept:city:berlin` → [concept city berlin].
 func graphRecallTokens(raw string) []string {
-	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
+	fields := textWords(raw)
 	out := make([]string, 0, len(fields))
 	seen := make(map[string]struct{}, len(fields))
 	for _, field := range fields {
-		if field == "" {
-			continue
-		}
 		if _, ok := seen[field]; ok {
 			continue
 		}
@@ -236,10 +231,7 @@ func graphNodeIndexTokens(record *GraphNodeRecord) []string {
 			}
 		}
 		for _, text := range values {
-			if len(text) > 2048 {
-				text = text[:2048]
-			}
-			for _, token := range graphRecallTokens(text) {
+			for _, token := range graphRecallTokens(textClip(text, 2048)) {
 				if !appendToken(token, propertyLimit) {
 					break
 				}
@@ -1035,16 +1027,31 @@ func (db *Database) graphResolveRecallTerm(
 			byQuery[queryToken] = found
 		}
 		for _, token := range termTokens {
-			frequency := uint64(0)
+			// Le altre grafie della parola si cercano sempre, non solo quando
+			// quella chiesta manca: un grafo scritto da più mani le ha entrambe.
+			var spellings []string
+			if opts.Expand.Lexical {
+				if spellings, err = db.graphTermSpellings(token); err != nil {
+					return nil, err
+				}
+			}
+			frequency, spelledFrequency := uint64(0), uint64(0)
 			if weighted {
 				frequency, err = db.graphTermDocumentFrequency(token)
 				if err != nil {
 					return nil, err
 				}
+				for _, spelling := range spellings {
+					count, err := db.graphTermDocumentFrequency(spelling)
+					if err != nil {
+						return nil, err
+					}
+					spelledFrequency += count
+				}
 			}
 			queryWeight := 1.0
 			if weighted {
-				queryWeight = graphTermIDF(documents, frequency)
+				queryWeight = graphTermIDF(documents, frequency+spelledFrequency)
 			}
 			queryWeights[token] = queryWeight
 			scanLimit := graphTermCandidateLimit
@@ -1061,6 +1068,20 @@ func (db *Database) graphResolveRecallTerm(
 					addEvidence(id, token, graphRecallLexicalEvidence{Weight: queryWeight, IndexedToken: token, Strength: 1})
 				}
 				found = len(ids) != 0
+				for _, spelling := range spellings {
+					ids, err := db.graphTermCandidates(spelling, graphTermCandidateLimit)
+					if err != nil {
+						return nil, err
+					}
+					for _, id := range ids {
+						addEvidence(id, token, graphRecallLexicalEvidence{
+							Weight:       queryWeight * textSpellingWeight,
+							IndexedToken: spelling,
+							Strength:     1,
+						})
+					}
+					found = found || len(ids) != 0
+				}
 			}
 			for _, associate := range learned[token] {
 				ids, err := db.graphWordNodes(associate.Word)
@@ -1135,14 +1156,14 @@ func (db *Database) graphResolveRecallTerm(
 				askedWeight += queryWeights[token]
 				if item.Learned {
 					for _, part := range strings.Fields(item.IndexedToken) {
-						matchedTokens[part] = struct{}{}
+						matchedTokens[textFold(part)] = struct{}{}
 					}
 					if item.Strength > learnedStrength {
 						learnedWord, learnedStrength = item.IndexedToken, item.Strength
 					}
 					continue
 				}
-				matchedTokens[item.IndexedToken] = struct{}{}
+				matchedTokens[textFold(item.IndexedToken)] = struct{}{}
 				if item.Fuzzy {
 					anyFuzzy = true
 				} else {
@@ -1152,7 +1173,7 @@ func (db *Database) graphResolveRecallTerm(
 			candidateTokens := graphRecallTokenSet(id)
 			sharedIDTokens := 0
 			for token := range candidateTokens {
-				if _, ok := matchedTokens[token]; ok {
+				if _, ok := matchedTokens[textFold(token)]; ok {
 					sharedIDTokens++
 				}
 			}
@@ -1788,14 +1809,14 @@ func graphBoundEpisodeReference(raw []byte) string {
 	if len(text) <= graphMaxReferenceLen {
 		return text
 	}
-	prefix := text[:graphMaxReferenceLen]
-	for index := len(prefix) - 1; index >= graphMaxReferenceLen/2; index-- {
-		switch prefix[index] {
-		case '.', '!', '?':
-			return strings.TrimSpace(prefix[:index+1])
-		}
+	// Anche la punteggiatura delle scritture che non usano il punto latino.
+	prefix := textClip(text, graphMaxReferenceLen)
+	index := strings.LastIndexAny(prefix, ".!?。！？｡।؟۔")
+	if index < graphMaxReferenceLen/2 {
+		return ""
 	}
-	return ""
+	_, size := utf8.DecodeRuneInString(prefix[index:])
+	return prefix[:index+size]
 }
 
 // hydrateAssociationEvidence legge i record solo dei nodi che escono davvero:

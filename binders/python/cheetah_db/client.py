@@ -65,6 +65,9 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 DEFAULT_PORT = 4455
+# The protocol separates with ASCII spaces only. ``str.strip()`` also removed
+# U+3000 or U+00A0 from the end of a payload whose size was already declared.
+_LINE_SPACES = " \t\r\n\v\f"
 DEFAULT_TIMEOUT_SECONDS = 1.0
 DEFAULT_IDLE_GRACE_SECONDS = 30.0
 
@@ -422,8 +425,8 @@ class CheetahClient:
     # ------------------------------------------------------------------ #
     def _encode_command(self, text: str) -> bytes:
         if self.binary_requested is None:
-            return (text.strip() + "\n").encode("utf-8")
-        return binary_codec.encode_command_line(text.strip(), self.binary)
+            return (text.strip(_LINE_SPACES) + "\n").encode("utf-8")
+        return binary_codec.encode_command_line(text.strip(_LINE_SPACES), self.binary)
 
     def _read_response(self) -> str | None:
         if self.binary_requested is None:

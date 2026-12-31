@@ -16,24 +16,18 @@
 
 const {
     buildCommand,
+    argumentBytes,
     encodeArgument,
+    fromWire,
+    isTextWire,
     numericField,
     parseBranches,
     parseCursor,
     parseItems,
     rawArgument,
+    toWire,
 } = require('./protocol');
 const { CheetahError } = require('./client');
-
-/** UTF-8 text → the latin1 spelling that puts those exact bytes on the wire. */
-function toWire(text) {
-    return Buffer.from(String(text), 'utf8').toString('latin1');
-}
-
-/** The inverse: latin1 wire text → the UTF-8 string it encodes. */
-function fromWire(text) {
-    return Buffer.from(String(text), 'latin1').toString('utf8');
-}
 
 function assertSingleLine(payload) {
     if (payload.includes('\n') || payload.includes('\r')) {
@@ -107,6 +101,15 @@ async function putValue(conn, key, payload, { upsert = false } = {}) {
 }
 
 /**
+ * A key inside the UTF-8 items JSON. Bytes that are not UTF-8 have no spelling
+ * there and go as hex, so a batch names a key exactly as a single write does.
+ */
+function batchKey(key) {
+    const wire = argumentBytes(key).toString('latin1');
+    return isTextWire(wire) ? wire : `x${Buffer.from(wire, 'latin1').toString('hex')}`;
+}
+
+/**
  * Bind many keys in **one** round trip.
  *
  * `putValue` is two requests per record — INSERT then PAIR_SET — which is the
@@ -131,10 +134,10 @@ async function putValuesBatch(conn, entries, { hidden = false, hexEncodeItems = 
         const value = assertSingleLine(toWire(payload));
         return hexEncodeItems
             ? {
-                k: `x${Buffer.from(String(key), 'latin1').toString('hex')}`,
+                k: `x${argumentBytes(key).toString('hex')}`,
                 v: `x${Buffer.from(value, 'latin1').toString('hex')}`,
             }
-            : { k: String(key), v: value };
+            : { k: batchKey(key), v: value };
     });
     const encoded = Buffer.from(JSON.stringify(items), 'latin1').toString('base64');
     const response = await conn.send(

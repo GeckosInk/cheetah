@@ -118,7 +118,9 @@ function bucketSweep(value, widthUnits, toleranceUnits) {
  */
 function assertValidKey(key) {
     assertUnreservedKey(key);
-    if (/\s/.test(key)) throw new Error(`cheetah key must not contain whitespace: ${key}`);
+    // ASCII spaces only: in a key spelled with `toWire`, `à` ends in byte A0,
+    // which `\s` would take for a no-break space.
+    if (/[ \t\r\n\v\f]/.test(key)) throw new Error(`cheetah key must not contain whitespace: ${key}`);
     if (String(key).startsWith('x')) {
         throw new Error(`cheetah key must not start with 'x' (it would be read as hex): ${key}`);
     }

@@ -1,6 +1,7 @@
 # To do:
 - **Reclaim dead trie space in place.** Node ids freed since the last open are reused only after a clean close, a node never shrinks back to a smaller slot, and a jump record replaced by a split stays in `jumps.bin`. Today `DB_EXPORT` + `DB_IMPORT` reclaims all three by rebuilding the database; a pass over a live one would spare the second copy. Import time is mostly the `fsync` of one value file per distinct payload size, which grouping small tables could cut.
 - **Learned words, next round.** (a) Inflected forms work when they are taught as words (ragdoll takes them from Wiktionary). A language-neutral rule for clients without such data is still open: a shared stem confirmed by the term index. (b) Learn from use: `mode=add` already accumulates evidence, but nothing feeds it. Candidates are declared `synonym` edges and seeds that keep resolving to the same nodes. (c) Let `GRAPH_SIMILAR` count learned words as shared ones.
+- **Unicode, next round.** Split Chinese, Japanese and Thai text into words (today a run of letters is one word), and consider an accent-insensitive comparison for `GRAPH_QUERY`, whose comparisons are bytewise.
 - **Graph SQL follow-ons:** workload-driven ORDER BY/HAVING and outer/arbitrary equijoins; consider SSD spill only when bounded in-memory grouping cannot satisfy measured workloads. Endpoint inner joins, relationship filters and grouping are shipped (see Done).
 - **GrailQA conversion:** use the [24-query conversion study](docs/conversion_to_cheetah_query.md) to define a versioned Freebase RDF import contract and a SPARQL-to-Cheetah converter with exhaustive paged client joins, term-preserving VALUES, typed FILTER/aggregate evaluation, and global distinct/count handling. Native joined continuation/completion, explicit bound-field comparisons, aliased/global-distinct answer projection and generic exact COUNT/MIN/MAX are implemented (see Done). Define RDF datatype/temporal behavior and extrema term-identity join-back in the converter; add selective verified range access and import/snapshot/plan metadata when measured workloads require them. Validate against a reference SPARQL engine on the same fixed RDF snapshot. The study supplies current-language commands and remaining RDF/compiler work, not an implemented converter or a completed Freebase import.
 - ~~**Hippocampus, consolidation step.**~~ — shipped, and deliberately *not* as derived edges. Writing `recalled_with` edges into the graph would have made recall's own echoes indistinguishable from asserted facts, and every consumer of `GRAPH_NEIGHBORS` would have started seeing them. What shipped instead is a cache in its own reserved namespace (`\x07gc:`, see *AGENTS.md → Graph association cache*): the same co-activation signal, stored where nothing mistakes it for the graph, and erasable without loss. The decay/forgetting rule the entry asked for is there too, running continuously rather than on request.
@@ -109,6 +110,11 @@ it *before* the `SCAN` refactor, with expectations captured from a server runnin
 the way the `DEL`/`JOB` expectations were.
 
 # Done (implemented + verified by tests — do not re-add):
+- **Unicode text, server and binders.** Words keep their combining marks, a word written without accents
+  finds the accented one (`equivoco` → `equìvoco`), and names may use any script
+  ([`text_unicode.go`](src/text_unicode.go)). The Node binder sent `ì` as a byte that is not UTF-8 and cut
+  characters above U+00FF; the Python one misread text values over binary connections. Verified by
+  [`text_unicode_test.go`](src/text_unicode_test.go) and by both binders against a live server.
 - **Faster repeated graph walks and better relationship matching.** [`graph_lookup.go`](src/graph_lookup.go)
   reuses complete small neighbourhoods and edge addresses. Traversals still verify each edge.
   Multihop expansion spends one slot per distinct next node and seeks a typed final destination.

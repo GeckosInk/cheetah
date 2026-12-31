@@ -150,6 +150,16 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
 
 ## Critical implementation contracts
 
+- **Text is UTF-8; bytes stay bytes.** Trie keys, payloads and `GRAPH_QUERY` comparisons are never
+  normalized. Only three things are: words entering an index, names that become files (databases,
+  exports, record and prediction tables) and record field names, all through
+  [`text_unicode.go`](src/text_unicode.go). Split and trim protocol lines with `protocolFields` /
+  `protocolTrim`, never `strings.Fields` / `TrimSpace`: those also cut U+00A0, U+0085 and U+3000, which
+  are content. Cut text with `textClip`, never by byte index.
+- **The exact spelling wins; the accent-free one only adds.** Indexes store the NFC lower-case word, so
+  `schön` and `schon` stay two words. `textFold` finds the other spellings of a word, at
+  `textSpellingWeight` (0.95). Ordinary NFC words are stored exactly as before, so old indexes stay
+  valid; the spelling rows are gained by `GRAPH_TERM_INDEX action=rebuild` and by teaching a word again.
 - **On-disk constants are a wire format.** [`types.go`](src/types.go) fixes `PairEntrySize = 11`
   (1 flag byte + 6 key bytes + 4 child bytes), `ValueLocationIndexSize = 5`,
   `EntriesPerValueTable = 65536`. Changing any of them breaks all existing databases; bump a format
@@ -388,7 +398,7 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   write path must call them or its nodes become unreachable by free-text seed.
 - **Term rarity/typo metadata is versioned inside the derived index.** Candidate rows keep their
   historical layout; `\x05gt:!c/` holds document frequencies, `!d/` indexed-document markers,
-  `!g/` trigram→token rows, and `!version` publishes completeness. Fresh indexes maintain v2 under
+  `!g/` trigram→token rows, `!f/<folded>/<token>` the accented spellings of a word, and `!version` publishes completeness. Fresh indexes maintain v2 under
   `Database.graphTermMu`; legacy candidates continue exact lookup with `weighted=0` until the final
   page of `GRAPH_TERM_INDEX action=rebuild` publishes v2. Never publish the version at rebuild start:
   partial counts must not influence IDF or fuzzy matching. `entries=` excludes the `!` subtree.
@@ -913,6 +923,18 @@ Small value/key utilities used across the engine.
 - **Common mistakes:** `parseValue` is where `x…` hex keys are interpreted; any new command taking a
   binary prefix should reuse it rather than re-implementing hex handling.
 
+#### [`src/text_unicode.go`](src/text_unicode.go)
+
+Everything the server knows about Unicode.
+
+- **Key symbols:** `protocolTrim`/`protocolFields` (ASCII separators only), `textCanonical` (NFC),
+  `textWords` (the one tokenizer of the term index and of learned words: lower case, combining marks kept
+  with their letter, soft hyphens and other invisible characters dropped), `textFold` (accents removed,
+  `ß`→`ss`, `ł`→`l`; marks that make another letter, as in `й` or `が`, are kept), `textClip` (cut on a
+  character boundary), `textValidName` (letters, marks and digits of any script plus given punctuation).
+- **Common mistakes:** changing `textWords` or `textFold` changes what is stored, so it needs a term-index
+  rebuild. Scripts written without spaces (Chinese, Japanese, Thai) give one word per run of letters.
+
 #### [`src/cache.go`](src/cache.go)
 
 Bounded LRU payload cache keyed by `<value_size, table_id, entry_id>`, sharded so concurrent reads
@@ -1261,6 +1283,8 @@ Per-database registry of named prediction tables, sanitizing table names into
   creating an empty table), `tablePaths`, `sanitizeTableName` (regex only for a name that needs it),
   `ListTables`, `Close`, `ensureOnDiskLocked` (the one-time name index), `ensureTablesLocked` (opens
   every listed table, for `ListTables` only).
+- **Names:** letters of any script are kept. They used to become `_`, so `città` and `cittè` shared one
+  file; `resolveTableNameLocked` still answers from such a file when the new name does not exist.
 - **Common mistakes:** the `onDisk` index is authoritative only because this manager is the sole
   writer of `prediction_*` files. A new path that creates one (a fork transfer writing files
   directly, say) must go through `Get` or add the name, or `GetExisting` will report it missing.
@@ -1471,7 +1495,10 @@ admits one edit through length 8 and two beyond it. Successful repairs surface a
 Learned words: which spellings, in any language, name the same concept. The lexical index compares
 letters and a `synonym` edge joins two *nodes*; this joins words, so a seed resolves to nodes that say
 it differently. Two rows per link, `\x09gw:w/<word>` → concepts and `\x09gw:c/<concept>` → words, each
-with a weight, in one compact versioned codec that refuses a truncated read.
+with a weight, in one compact versioned codec that refuses a truncated read. `\x09gw:f/<folded>/<word>`
+leads from the accent-free form to the taught word: a word never taught as written takes the meanings of
+its other spellings together (`graphWordConcepts`). `graphWordSyncSpellingLocked` keeps that row; every
+path that writes or removes a word must call it.
 
 - **Strength** between two words is the square root of the cosine of their concept vectors: 1 when
   they mean exactly the same things, low when an ambiguous word shares one sense of many. The root
@@ -1868,6 +1895,12 @@ lessons, forgetting, untaught senses, stand-ins of a word the graph says, compar
 bad lessons as a whole, the row codec, concurrent lessons with recalls,
 survival across a reopen, a term-index drop and an export/import.
 
+#### [`src/text_unicode_test.go`](src/text_unicode_test.go)
+
+Words and folding across scripts; recall and learned words by composed, decomposed and accent-free
+spelling, with their rows maintained through rebuild and delete; Unicode spaces kept in payloads and ids;
+Unicode names, and the unsafe ones refused; prediction tables kept apart.
+
 #### [`src/graph_recall_test.go`](src/graph_recall_test.go)
 
 Associative recall: multi-seed convergence and the `min_sources=2` view, novelty ordering (a distant
@@ -2124,6 +2157,10 @@ changes the wire and nothing else. Plus
 it if missing; `serverBinaryName` selects `cheetah-server.exe` on Windows so the built binary is
 actually spawnable).
 
+- **Text goes out as UTF-8.** `wireLine` ([`lib/protocol.js`](binders/nodejs/lib/protocol.js)) encodes every
+  command but `INSERT`/`EDIT`, whose payload the caller spells with `toWire`; `parseResponse` decodes every
+  field but `value=`. A key string is one byte per character up to U+00FF, as scans return it, and UTF-8
+  above. Items of a `BATCH` are text (`fromWire`), since JSON is UTF-8.
 - **It is a client, not part of the server binary.** `go build ./...` never sees it. It is also not
   published to npm from here; consumers vendor the repository (usually as a git submodule) and
   `require` the directory.
@@ -2142,7 +2179,7 @@ actually spawnable).
   ([`test/admin.test.js`](binders/nodejs/test/admin.test.js)), and `CheetahDatabase` against an
   in-memory stand-in that speaks the same line protocol, and the binary codec plus the `ALIAS` layer
   ([`test/binary.test.js`](binders/nodejs/test/binary.test.js)). `CHEETAH_INTEGRATION=1` additionally
-  builds the server and round-trips against it (22 subtests, one of them the whole binder driven over
+  builds the server and round-trips against it (23 subtests, one of them the whole binder driven over
   a binary connection; structured traversal is checked in both directions and transports,
   [`test/integration.test.js`](binders/nodejs/test/integration.test.js)). These are **not** part of
   `go test ./src`; run them when you change a command's response shape.
@@ -2207,14 +2244,14 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `BATCH` must explicitly send `continue_on_error=1` when using the binders' continue-by-default API;
   omission means stop-on-error to the server.
 - **Tests:** `python3 -m unittest discover -s tests -t .` from
-  [`binders/python/`](binders/python/) — 204 tests (188 passing + 16 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
+  [`binders/python/`](binders/python/) — 211 tests (193 passing + 18 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
   ([`tests/test_binary.py`](binders/python/tests/test_binary.py)), KV/graph/record/job
   and database-operation call shapes, and `CheetahDatabase` against an in-memory stand-in
   ([`tests/fakes.py`](binders/python/tests/fakes.py), which reproduces enough record-table semantics
   to be worth asserting against: append-only offsets, a drop that leaves a hole, a short row reading
   null, and a compaction that bumps a generation). `CHEETAH_INTEGRATION=1` additionally builds the
   server, boots it on a free port in a temporary data directory and round-trips against it
-  (16 tests, [`tests/test_integration.py`](binders/python/tests/test_integration.py), three of them
+  (18 tests, [`tests/test_integration.py`](binders/python/tests/test_integration.py), three of them
   driving the binder over a binary connection and proving a table's numeric profile is shared by
   every client). Not part of
   `go test ./src`. The stale-binary trap noted for the Node binder applies here too.
@@ -2753,7 +2790,8 @@ a response line without changing **both binders** ships a client that parses the
 ## Build, run, test, and debug
 
 Prerequisite: Go 1.24+ (module declares `go 1.24.4`; developed against the 1.25 toolchain). No CGO,
-no external services.
+no external services. One Go module is required, `golang.org/x/text` (Unicode normalization), so the
+first build needs network access or a filled module cache.
 
 Build the server (produces the untracked `cheetah-server`):
 
@@ -2982,6 +3020,7 @@ seen in old docs are **client-side**; the server does not read them.
 | An edge update rewrites only changed property indexes and reads back current | [`TestGraphEdgeUpdateKeepsIndexesAndReadsCurrent`](src/graph_recall_test.go) |
 | Recall relevance on held-out data, load rate and latency | [`TestGraphQualityBenchmark`, `TestGraphSimilarHeldOutFacts`](src/graph_quality_bench_test.go) (`CHEETAHDB_GRAPH_BENCH=1`) |
 | Free-text seeds resolve lexically + through alias edges; `expand=exact` disables both | [`TestGraphRecallResolvesLexicalTermsAndSynonyms`](src/graph_recall_test.go) |
+| Unicode words, accent-free lookup, separators, names | [`text_unicode_test.go`](src/text_unicode_test.go) |
 | Learned words lead to the same context from any language; ambiguity lowers the association; phrases | [`TestGraphWordsLeadToTheSameContextInAnyLanguage`, `TestGraphWordsAmbiguityLowersTheAssociation`, `TestGraphWordsPhrases`](src/graph_words_test.go) |
 | Untaught senses weaken an association; a word the graph says leans less on its stand-ins; comparing texts | [`TestGraphWordsOtherSensesWeakenAnAssociation`, `TestGraphWordsAlreadySaidByTheGraphLeanLessOnSynonyms`, `TestGraphWordsCompareTexts`, `TestGraphWordsCompareRefusesBadInput`](src/graph_words_test.go) |
 | `GRAPH_WORDS` lessons: idempotent, additive, refused whole, forgotten, kept across reopen/export | [`TestGraphWordsLessonsAreIdempotentAdditiveAndForgettable`, `TestGraphWordsRefusesBadLessonsWhole`, `TestGraphWordsLearnConcurrentlyAndSurviveReopen`, `TestGraphWordsTravelWithAnExport`](src/graph_words_test.go) |
@@ -3119,6 +3158,8 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
   episodic reference hydration, `GRAPH_SIMILAR`, and the `\x05gt:` lexical term index behind
   `GRAPH_TERM_INDEX`, including IDF frequencies and bounded typo repair. Recall decay adapts from
   quantized per-query-shape cache evidence and optional relation-specific prediction rows.
+- Unicode text: words in any script, found with or without accents, and Unicode names
+  ([`text_unicode.go`](src/text_unicode.go)).
 - Learned words under `\x09gw:`: `GRAPH_WORDS` teaches synonyms and translations, `GRAPH_RECALL` follows
   them while resolving seeds, weighted by ambiguity. `GRAPH_WORDS compare` scores how much texts say
   the same with them. `DEL graph_words`.
@@ -3144,7 +3185,7 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
 - **Node.js binder** ([`binders/nodejs/`](binders/nodejs/)) — dependency-free client: codec, pooled
   TCP client, KV/graph/record/job/prediction/admin helpers, key primitives, token vocabulary,
   subclassable `CheetahDatabase`, the binary transport and the `ALIAS` discovery layer, and a
-  test-server launcher. Verified by its own suite (151 passing unit tests, one gated integration test) plus a live round-trip against a spawned server (`CHEETAH_INTEGRATION=1`, 22 subtests: KV,
+  test-server launcher. Verified by its own suite (157 passing unit tests, one gated integration test) plus a live round-trip against a spawned server (`CHEETAH_INTEGRATION=1`, 23 subtests: KV,
   UTF-8 payloads, batch writes, cursor paging, the `continuations` reducer, vocabulary allocation,
   `GRAPH_RECALL` convergence, a record table through define/partial-write/add/drop/compact/drop,
   `DB_CREATE` with its own settings, a detached `JOB` reduce, server gauges, subclass lifecycle,
@@ -3152,9 +3193,9 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
   distinct continuation and exact count).
 - **Python binder** ([`binders/python/`](binders/python/)) — standard-library-only client covering
   the same surface, with the differences that follow from a synchronous host (no pipelining; one
-  socket per thread; binary payloads base64 rather than latin1). Verified by its own suite (188 passing
-  tests against an in-memory stand-in, 16 gated integration skips) plus a live round-trip against a spawned server
-  (`CHEETAH_INTEGRATION=1`, 16 tests: UTF-8 and binary payloads, `PAIR_PUT_BATCH`, hidden pairs,
+  socket per thread; binary payloads base64 rather than latin1). Verified by its own suite (193 passing
+  tests against an in-memory stand-in, 18 gated integration skips) plus a live round-trip against a spawned server
+  (`CHEETAH_INTEGRATION=1`, 18 tests: UTF-8 and binary payloads, `PAIR_PUT_BATCH`, hidden pairs,
   cursor paging, the `continuations` reducer, graph write/degree/recall, record-table lifecycle and
   schema evolution, `DB_CREATE` settings, a detached `JOB` reduce,
   one-file export/import plus `PAIR_PACK`, `SYSTEM_STATS`/`FILE_CHECKPOINT`, vocabulary allocation, layout guard, `RESET_DB` and text/binary

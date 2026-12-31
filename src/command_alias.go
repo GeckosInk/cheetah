@@ -153,7 +153,7 @@ func registerDeleteAliases(registry *commandAliasRegistry) {
 	registry.Register(&commandAlias{
 		Name: "PAIR_PURGE",
 		Rewrite: func(db *Database, args string) (microCall, string, error) {
-			fields := strings.Fields(args)
+			fields := protocolFields(args)
 			if len(fields) == 0 {
 				return microCall{}, "ERROR,pair_purge_requires_prefix", nil
 			}

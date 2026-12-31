@@ -53,6 +53,11 @@ class ClientTests(unittest.TestCase):
         self.assertTrue(client.execute("PAIR_SET", "a:1", 5).ok)
         self.assertEqual(client.execute("PAIR_GET", "a:1").int_field("key"), 5)
 
+    def test_only_ascii_spaces_are_trimmed_from_a_line(self) -> None:
+        # U+3000 ends the payload; losing it broke the size declared with it.
+        line = "INSERT:9 東京\u3000"
+        self.assertEqual(self.client()._encode_command(line + " "), (line + "\n").encode("utf-8"))
+
     def test_a_dropped_connection_is_reopened_on_the_next_command(self) -> None:
         client = self.client()
         client.connect()

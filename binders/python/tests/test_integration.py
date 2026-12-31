@@ -56,6 +56,19 @@ class LiveServerTests(unittest.TestCase):
             kv.get_json(self.conn, "u:1"), {"name": "Ada", "note": "one, two — três"}
         )
 
+    def test_text_of_any_script_means_the_same_in_both_transports(self) -> None:
+        for binary in (False, True):
+            with self.subTest(binary=binary):
+                client = CheetahClient("127.0.0.1", self.server.port, database="unicode_text", binary=binary)
+                self.addCleanup(client.close)
+                for key, value in (("latin", "equìvoco"), ("east", "東京\u3000")):
+                    kv.put_value(client, f"{binary}:{key}", value)
+                    self.assertEqual(kv.get_value(client, f"{binary}:{key}"), value)
+                graph.set_node(client, "equìvoco", labels=["città"])
+                for seed in ("equìvoco", "equivoco", "equi\u0300voco"):
+                    seeds = graph.recall(client, [seed])["seeds"]
+                    self.assertEqual(seeds[0]["matches"][0]["id"], "equìvoco")
+
     def test_binary_round_trip(self) -> None:
         payload = bytes(range(0, 256))
         kv.put_bytes(self.conn, "b:1", payload, upsert=True)

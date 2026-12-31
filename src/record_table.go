@@ -417,7 +417,7 @@ func recordFieldNameSet(raw string) (map[string]struct{}, error) {
 	}
 	out := make(map[string]struct{})
 	for _, part := range strings.Split(trimmed, ",") {
-		name := strings.ToLower(strings.TrimSpace(part))
+		name := recordFieldKey(part)
 		if name == "" {
 			continue
 		}

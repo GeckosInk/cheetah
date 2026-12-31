@@ -289,7 +289,7 @@ func (db *Database) microGraphWordsGet(args microArgs) (microResponse, error) {
 		}
 		limit = min(parsed, graphWordsMaxPeers)
 	}
-	concepts, err := db.graphWordRow(graphWordKey(word))
+	concepts, err := db.graphWordConcepts(word)
 	if err != nil {
 		return microSilent(), err
 	}

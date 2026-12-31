@@ -28,7 +28,7 @@
 // those builders plus one `send`.
 
 const { CheetahError } = require('./client');
-const { buildKeyValueCommand, decodePayload, encodeArgument, numericField, parseCursor, rawArgument } =
+const { buildKeyValueCommand, decodePayload, encodeTextArgument, numericField, parseCursor, rawArgument } =
     require('./protocol');
 
 /** Field kinds the server understands (record_schema.go → recordKindAliases). */
@@ -50,21 +50,23 @@ const RESERVED_FIELD_NAMES = Object.freeze(new Set([
     'type', 'bytes', 'width', 'name', 'id',
 ]));
 
-const FIELD_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
-const TABLE_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
+// Letters and digits of any script, as the server accepts them (src/text_unicode.go).
+const FIELD_NAME_PATTERN = /^\p{L}[\p{L}\p{M}\p{Nd}_]*$/u;
+const TABLE_NAME_PATTERN = /^[\p{L}\p{Nd}_-][\p{L}\p{M}\p{Nd}_-]*$/u;
+const MAX_TABLE_NAME_BYTES = 64;
 
 const DEFAULT_SCAN_LIMIT = 500;
 
 function tableName(name) {
-    const text = String(name || '').trim();
-    if (!text || text.length > 64 || !TABLE_NAME_PATTERN.test(text)) {
+    const text = String(name || '').trim().normalize('NFC');
+    if (!text || Buffer.byteLength(text) > MAX_TABLE_NAME_BYTES || !TABLE_NAME_PATTERN.test(text)) {
         throw new CheetahError(`cheetah record table name is invalid: ${JSON.stringify(name)}`);
     }
     return text;
 }
 
 function fieldName(name) {
-    const text = String(name || '').trim().toLowerCase();
+    const text = String(name || '').trim().normalize('NFC').toLowerCase().normalize('NFC');
     if (!FIELD_NAME_PATTERN.test(text)) {
         throw new CheetahError(`cheetah record field name is invalid: ${JSON.stringify(name)}`);
     }
@@ -164,7 +166,7 @@ function encodeFieldValue(name, value) {
         }
         return value;
     }
-    return encodeArgument(value);
+    return encodeTextArgument(value);
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +208,7 @@ function buildTables() {
 function buildSet(table, key, values) {
     const entries = Object.entries(values || {});
     if (entries.length === 0) throw new CheetahError('cheetah RECORD set needs at least one field');
-    const fields = { table: tableName(table), key: encodeArgument(key) };
+    const fields = { table: tableName(table), key: encodeTextArgument(key) };
     for (const [name, value] of entries) {
         fields[fieldName(name)] = encodeFieldValue(name, value);
     }
@@ -216,7 +218,7 @@ function buildSet(table, key, values) {
 function buildGet(table, key, { fields = null } = {}) {
     return buildKeyValueCommand('RECORD get', {
         table: tableName(table),
-        key: encodeArgument(key),
+        key: encodeTextArgument(key),
         fields: fields === null ? null : commaList(fields.map(fieldName)),
     });
 }
@@ -224,7 +226,7 @@ function buildGet(table, key, { fields = null } = {}) {
 function buildScan(table, { prefix = null, limit = DEFAULT_SCAN_LIMIT, cursor = null, fields = null } = {}) {
     return buildKeyValueCommand('RECORD scan', {
         table: tableName(table),
-        prefix: prefix === null || prefix === '' ? null : encodeArgument(prefix),
+        prefix: prefix === null || prefix === '' ? null : encodeTextArgument(prefix),
         limit: limit || null,
         // The cursor is already in the server's own x<hex> spelling; encoding it
         // again would resume the sweep from a prefix that does not exist.
@@ -246,7 +248,7 @@ function buildSelect(
         field: fieldName(field),
         op: predicate,
         value: encodeFieldValue(field, value),
-        prefix: prefix === null || prefix === '' ? null : encodeArgument(prefix),
+        prefix: prefix === null || prefix === '' ? null : encodeTextArgument(prefix),
         limit: limit || null,
         budget: budget || null,
         cursor: cursor ? rawArgument(cursor) : null,
@@ -270,7 +272,7 @@ function buildIndex(table, field = null, { action = 'create' } = {}) {
 }
 
 function buildDeleteRow(table, key) {
-    return buildKeyValueCommand('DEL records', { table: tableName(table), key: encodeArgument(key) });
+    return buildKeyValueCommand('DEL records', { table: tableName(table), key: encodeTextArgument(key) });
 }
 
 function buildDropTable(table) {

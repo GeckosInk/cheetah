@@ -10,6 +10,8 @@
 //	\x09gw:w/<parola>   → i concetti che la parola può voler dire, con un peso
 //	\x09gw:c/<concetto> → le parole che lo dicono, in qualunque lingua
 //	\x09gw:i/<parola>   → quanto conta in una frase, se non quanto le altre
+//	\x09gw:f/<ridotta>/<parola> → le grafie accentate di una parola, per chi la
+//	                      cerca senza accenti (textFold)
 //
 // Quanto due parole si somigliano viene dal coseno dei loro vettori di concetti:
 // 1 quando vogliono dire esattamente le stesse cose, poco quando una parola molto
@@ -34,7 +36,6 @@ import (
 	"math"
 	"sort"
 	"strings"
-	"unicode"
 )
 
 const (
@@ -42,6 +43,7 @@ const (
 	graphWordsWordPrefix       = graphWordsPrefix + "w/"
 	graphWordsConceptPrefix    = graphWordsPrefix + "c/"
 	graphWordsImportancePrefix = graphWordsPrefix + "i/"
+	graphWordsFoldPrefix       = graphWordsPrefix + "f/"
 
 	graphWordsRowVersion = 1
 	// Una locuzione ("guinea pig") è un termine solo fino a quattro parole.
@@ -98,9 +100,7 @@ type graphWordAssociate struct {
 // graphWordNormalize riduce una parola o locuzione alla forma che l'indice
 // lessicale conosce: minuscole, solo lettere e cifre, uno spazio fra i pezzi.
 func graphWordNormalize(raw string) (string, error) {
-	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
+	fields := textWords(raw)
 	if len(fields) == 0 || len(fields) > graphWordsMaxTokens {
 		return "", errGraphWordInvalid
 	}
@@ -121,6 +121,55 @@ func graphWordConceptID(raw string) (string, error) {
 
 func graphWordKey(word string) []byte {
 	return []byte(graphWordsWordPrefix + graphEncodeSegment(word))
+}
+
+func graphWordFoldScanPrefix(folded string) []byte {
+	return []byte(graphWordsFoldPrefix + graphEncodeSegment(folded) + "/")
+}
+
+// graphWordSyncSpellingLocked tiene la riga che porta dalla parola senza accenti
+// a questa, finché della parola si sa qualcosa. Le parole imparate prima che
+// queste righe esistessero la ottengono ripetendo la lezione.
+func (db *Database) graphWordSyncSpellingLocked(word string) error {
+	folded := textFold(word)
+	if folded == word {
+		return nil
+	}
+	key := append(graphWordFoldScanPrefix(folded), graphEncodeSegment(word)...)
+	for _, row := range [][]byte{graphWordKey(word), graphWordImportanceKey(word)} {
+		if _, found, err := db.getPairPayload(row); err != nil {
+			return err
+		} else if found {
+			return db.graphEnsurePairPayload(key, []byte(word))
+		}
+	}
+	_, err := db.graphDeletePairAndPayload(key)
+	return err
+}
+
+// graphWordConcepts dice i concetti di una parola. Se con quella grafia non è mai
+// stata insegnata valgono le altre, insieme: "pesca" chiede sia "pèsca" sia
+// "pésca", ed è giusto che ne erediti l'ambiguità.
+func (db *Database) graphWordConcepts(word string) ([]graphWordWeight, error) {
+	row, err := db.graphWordRow(graphWordKey(word))
+	if err != nil || len(row) > 0 {
+		return row, err
+	}
+	spellings, err := db.graphSpellingsUnder(graphWordFoldScanPrefix(textFold(word)), word)
+	if err != nil {
+		return nil, err
+	}
+	for _, spelling := range spellings {
+		spelled, err := db.graphWordRow(graphWordKey(spelling))
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range spelled {
+			row, _ = graphWordRowSet(row, entry.Name, entry.Weight, true)
+		}
+	}
+	sort.SliceStable(row, func(i, j int) bool { return row[i].Weight > row[j].Weight })
+	return row, nil
 }
 
 func graphWordConceptKey(concept string) []byte {
@@ -286,6 +335,9 @@ func (db *Database) graphWordsLearn(rawConcept string, words []graphWordWeight, 
 		if err := db.graphWordWriteRow(graphWordKey(entry.Name), rows[i]); err != nil {
 			return 0, err
 		}
+		if err := db.graphWordSyncSpellingLocked(entry.Name); err != nil {
+			return 0, err
+		}
 	}
 	return len(lesson), db.graphWordWriteRow(graphWordConceptKey(concept), members)
 }
@@ -305,6 +357,9 @@ func (db *Database) graphWordsForgetConcept(rawConcept string) (bool, error) {
 		if err := db.graphWordUnlinkLocked(graphWordKey(member.Name), concept); err != nil {
 			return false, err
 		}
+		if err := db.graphWordSyncSpellingLocked(member.Name); err != nil {
+			return false, err
+		}
 	}
 	return true, db.graphWordWriteRow(graphWordConceptKey(concept), nil)
 }
@@ -321,8 +376,11 @@ func (db *Database) graphWordsForgetWord(rawWord string) (bool, error) {
 		return false, err
 	}
 	concepts, err := db.graphWordRow(graphWordKey(word))
-	if err != nil || len(concepts) == 0 {
+	if err != nil {
 		return weighted, err
+	}
+	if len(concepts) == 0 {
+		return weighted, db.graphWordSyncSpellingLocked(word)
 	}
 	for _, concept := range concepts {
 		if concept.Name == graphWordsOther {
@@ -332,7 +390,10 @@ func (db *Database) graphWordsForgetWord(rawWord string) (bool, error) {
 			return false, err
 		}
 	}
-	return true, db.graphWordWriteRow(graphWordKey(word), nil)
+	if err := db.graphWordWriteRow(graphWordKey(word), nil); err != nil {
+		return false, err
+	}
+	return true, db.graphWordSyncSpellingLocked(word)
 }
 
 // graphWordsDescribe insegna ciò che riguarda una parola sola: quanto pesano i
@@ -368,16 +429,19 @@ func (db *Database) graphWordsDescribe(rawWord string, other, importance *float6
 			return err
 		}
 	}
-	if importance == nil {
-		return nil
+	if importance != nil {
+		key := graphWordImportanceKey(word)
+		if *importance == 1 {
+			_, err = db.graphDeletePairAndPayload(key)
+		} else {
+			err = db.graphEnsurePairPayload(key,
+				binary.LittleEndian.AppendUint32([]byte{graphWordsRowVersion}, math.Float32bits(float32(*importance))))
+		}
+		if err != nil {
+			return err
+		}
 	}
-	key := graphWordImportanceKey(word)
-	if *importance == 1 {
-		_, err := db.graphDeletePairAndPayload(key)
-		return err
-	}
-	return db.graphEnsurePairPayload(key,
-		binary.LittleEndian.AppendUint32([]byte{graphWordsRowVersion}, math.Float32bits(float32(*importance))))
+	return db.graphWordSyncSpellingLocked(word)
 }
 
 func graphWordImportanceKey(word string) []byte {
@@ -386,6 +450,14 @@ func graphWordImportanceKey(word string) []byte {
 
 func (db *Database) graphWordImportance(word string) (float64, error) {
 	raw, found, err := db.getPairPayload(graphWordImportanceKey(word))
+	if err == nil && !found {
+		// "perche" conta poco quanto "perché".
+		var spellings []string
+		spellings, err = db.graphSpellingsUnder(graphWordFoldScanPrefix(textFold(word)), word)
+		for i := 0; err == nil && !found && i < len(spellings); i++ {
+			raw, found, err = db.getPairPayload(graphWordImportanceKey(spellings[i]))
+		}
+	}
 	if err != nil || !found {
 		return 1, err
 	}
@@ -440,7 +512,7 @@ func (db *Database) graphWordAssociates(
 	limit int,
 	usable func(word string) (bool, error),
 ) (associates []graphWordAssociate, learned bool, err error) {
-	concepts, err := db.graphWordRow(graphWordKey(word))
+	concepts, err := db.graphWordConcepts(word)
 	if err != nil || len(concepts) == 0 {
 		return nil, false, err
 	}
@@ -506,7 +578,7 @@ func (db *Database) graphWordNodes(word string) ([]string, error) {
 	tokens := strings.Fields(word)
 	var nodes []string
 	for i, token := range tokens {
-		ids, err := db.graphTermCandidates(token, graphTermCandidateLimit)
+		ids, err := db.graphTermCandidatesAnySpelling(token, graphTermCandidateLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -541,7 +613,7 @@ func (db *Database) graphLearnedSubstitutes(tokens []string) (map[string][]graph
 		for _, token := range strings.Fields(word) {
 			known, seen := indexed[token]
 			if !seen {
-				ids, err := db.graphTermCandidates(token, 1)
+				ids, err := db.graphTermCandidatesAnySpelling(token, 1)
 				if err != nil {
 					return false, err
 				}
@@ -620,9 +692,7 @@ type graphWordsComparison struct {
 
 // graphWordsText spezza un testo in parole distinte, nell'ordine in cui arrivano.
 func graphWordsText(raw string) ([]string, error) {
-	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
+	fields := textWords(raw)
 	if len(fields) == 0 || len(fields) > graphWordsMaxTextTokens {
 		return nil, errGraphWordText
 	}
@@ -641,19 +711,24 @@ func (db *Database) graphWordsCompare(text string, others []string) ([]graphWord
 	}
 	targets := make([][]string, len(others))
 	sets := make([]map[string]bool, len(others))
+	// Le stesse parole senza accenti: una sostituta, o la parola stessa, vale
+	// anche se l'altro testo la scrive con un'altra grafia.
+	folds := make([]map[string]bool, len(others))
 	present := make(map[string]bool)
 	for i, other := range others {
 		if targets[i], err = graphWordsText(other); err != nil {
 			return nil, fmt.Errorf("%w:index=%d", err, i)
 		}
 		sets[i] = make(map[string]bool, len(targets[i]))
+		folds[i] = make(map[string]bool, len(targets[i]))
 		for _, token := range targets[i] {
-			sets[i][token], present[token] = true, true
+			folded := textFold(token)
+			sets[i][token], folds[i][folded], present[folded] = true, true, true
 		}
 	}
-	contains := func(set map[string]bool, phrase string) bool {
+	contains := func(folds map[string]bool, phrase string) bool {
 		for _, token := range strings.Fields(phrase) {
-			if !set[token] {
+			if !folds[textFold(token)] {
 				return false
 			}
 		}
@@ -667,8 +742,9 @@ func (db *Database) graphWordsCompare(text string, others []string) ([]graphWord
 		return nil, err
 	}
 	sourceSet := make(map[string]bool, len(source))
+	sourceFolds := make(map[string]bool, len(source))
 	for _, token := range source {
-		sourceSet[token] = true
+		sourceSet[token], sourceFolds[textFold(token)] = true, true
 	}
 	weights := make(map[string]float64)
 	weigh := func(token string) (float64, error) {
@@ -681,7 +757,7 @@ func (db *Database) graphWordsCompare(text string, others []string) ([]graphWord
 	}
 	out := make([]graphWordsComparison, len(others))
 	for i := range targets {
-		answered := make(map[string]float64) // parola dell'altro testo → forza
+		answered := make(map[string]float64) // parola dell'altro testo, senza accenti → forza
 		covers, total := 0.0, 0.0
 		for _, token := range source {
 			weight, err := weigh(token)
@@ -690,15 +766,18 @@ func (db *Database) graphWordsCompare(text string, others []string) ([]graphWord
 			}
 			best := 0.0
 			for _, peer := range substitutes[token] {
-				if contains(sets[i], peer.Word) {
+				if contains(folds[i], peer.Word) {
 					best = max(best, peer.Strength)
 					for _, part := range strings.Fields(peer.Word) {
-						answered[part] = max(answered[part], peer.Strength)
+						folded := textFold(part)
+						answered[folded] = max(answered[folded], peer.Strength)
 					}
 				}
 			}
 			if sets[i][token] {
 				best = 1
+			} else if folds[i][textFold(token)] {
+				best = max(best, textSpellingWeight)
 			}
 			covers += weight * best
 			total += weight
@@ -712,9 +791,11 @@ func (db *Database) graphWordsCompare(text string, others []string) ([]graphWord
 			if err != nil {
 				return nil, err
 			}
-			best := answered[token]
+			best := answered[textFold(token)]
 			if sourceSet[token] {
 				best = 1
+			} else if sourceFolds[textFold(token)] {
+				best = max(best, textSpellingWeight)
 			}
 			covered += weight * best
 			total += weight

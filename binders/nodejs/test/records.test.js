@@ -207,3 +207,11 @@ test('deleteRow and dropTable are idempotent about a missing target', async () =
     const dropped = fakeConn(() => 'SUCCESS,deleted=6,table=t,dropped=1');
     assert.equal(await records.dropTable(dropped, 't'), 6);
 });
+
+test('field and table names may use any script', () => {
+    const { fieldSpec } = require('../lib/records');
+    assert.equal(fieldSpec('qualità:uint:4'), 'qualità:uint:4');
+    assert.equal(fieldSpec('qualita\u0300:uint:4'), 'qualità:uint:4');
+    assert.throws(() => fieldSpec('a\u202eb:uint:4'));
+    assert.throws(() => fieldSpec('\u0301x:uint:4'));
+});

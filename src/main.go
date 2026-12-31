@@ -63,7 +63,7 @@ func runCLI(engine *Engine) {
 			break
 		}
 
-		line := strings.TrimSpace(scanner.Text())
+		line := protocolTrim(scanner.Text())
 		if line == "" {
 			continue
 		}

@@ -174,7 +174,7 @@ func (s *TCPServer) handleConnection(conn net.Conn) {
 			break
 		}
 
-		line = strings.TrimSpace(line)
+		line = protocolTrim(line)
 		if line == "" {
 			continue
 		}

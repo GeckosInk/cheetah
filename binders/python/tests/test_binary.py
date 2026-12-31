@@ -278,6 +278,14 @@ class BinaryResponseTests(unittest.TestCase):
                 # And the line still parses exactly as over a text socket.
                 self.assertEqual(parse_response(decoded.line).status, line.split(",")[0])
 
+    def test_read_payload_is_text_when_it_is_utf8(self) -> None:
+        wire = "equìvoco 東".encode("utf-8").decode("latin1")
+        frame = encode_response_frame(f"SUCCESS,size=13,value={wire}", self.session)
+        decoded = binary.decode_response(
+            frame[binary.FRAME_HEADER_BYTES :], self.session, self.session.widths
+        )
+        self.assertEqual(decoded.fields["value"], "equìvoco 東")
+
     def test_read_payload_survives_bytes_that_are_not_text(self) -> None:
         raw = "\x00\xff,\x01"
         frame = encode_response_frame(f"SUCCESS,size=4,value={raw}", self.session)

@@ -148,12 +148,14 @@ to prevent.
   `setEdgeBatch` returns that accounting rather than a boolean, and its optional
   `chunkSize` is off by default because splitting a list changes what a partial
   failure leaves behind.
-- **The canonical command line is a latin1 byte spelling** for byte
-  transparency, so UTF-8 payloads are transcoded at both edges
-  (`kv.toWire`/`kv.fromWire`). Text sockets write that spelling directly;
-  binary sockets preserve those same bytes while framing it. Skipping that —
-  or re-encoding the latin1 spelling as UTF-8 in a transcoder — mangles any
-  non-ASCII string you store.
+- **Text is UTF-8, payloads and keys are bytes.** Write ids, labels, words and
+  clauses as ordinary strings: `send` encodes them, and response fields come back
+  as text. Two things stay in your hands. The payload of a raw `INSERT`/`EDIT`
+  and the `value=` you read are bytes, spelled with `kv.toWire`/`kv.fromWire`
+  (`putJson`/`getJson` do it for you). A **key** given as a string is one byte per
+  character up to U+00FF, because that is how scans return keys; a string with any
+  higher character is sent as UTF-8. If other clients read the same accented keys,
+  pass `kv.toWire(key)` or a Buffer.
 - **Keys are an index, not a label.** In a pair trie the key bytes *are* the
   index, so changing a key layout means rebuilding the database. Use fixed-width
   lowercase hex for numeric segments (`keys.hex`) — a scan is byte-ordered, and

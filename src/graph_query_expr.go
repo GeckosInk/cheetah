@@ -5,6 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type graphQueryField struct {
@@ -32,11 +33,11 @@ type graphQueryToken struct {
 }
 
 func graphQueryIdentifier(raw string) bool {
-	if raw == "" {
+	if raw == "" || !utf8.ValidString(raw) {
 		return false
 	}
 	for _, ch := range raw {
-		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_') {
+		if ch != '_' && !textNameRune(ch) {
 			return false
 		}
 	}
@@ -102,12 +103,17 @@ func graphQueryReadString(raw string, start int) (int, string, error) {
 			return i + 1, out.String(), nil
 		}
 		if ch == '\\' && i+1 < len(raw) {
-			decoded, _, tail, err := strconv.UnquoteChar(raw[i:], quote)
+			decoded, multibyte, tail, err := strconv.UnquoteChar(raw[i:], quote)
 			if err != nil {
 				return 0, "", fmt.Errorf("invalid_string_escape")
 			}
 			consumed := len(raw[i:]) - len(tail)
-			out.WriteRune(decoded)
+			// "\xc3\xa0" sono i due byte di "à", non due caratteri.
+			if decoded < utf8.RuneSelf || multibyte {
+				out.WriteRune(decoded)
+			} else {
+				out.WriteByte(byte(decoded))
+			}
 			i += consumed - 1
 			continue
 		}

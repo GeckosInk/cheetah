@@ -6,9 +6,16 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
-var tableNameSanitizer = regexp.MustCompile(`[^a-zA-Z0-9_\-]`)
+// legacyTableNameSanitizer è la regola di prima, che riduceva a "_" ogni lettera
+// non ASCII: "città" e "cittè" finivano nello stesso file. Serve solo a ritrovare
+// le tabelle scritte allora.
+var legacyTableNameSanitizer = regexp.MustCompile(`[^a-zA-Z0-9_\-]`)
+
+const predictionTableNameMax = 64
 
 type PredictionManager struct {
 	basePath string
@@ -38,39 +45,61 @@ func (pm *PredictionManager) tablePaths(name string) (string, string) {
 }
 
 func predictionTableNameIsClean(name string) bool {
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-':
-		default:
-			return false
-		}
-	}
-	return true
+	return textValidName(name, "_-")
 }
 
 func (pm *PredictionManager) sanitizeTableName(raw string) string {
-	name := raw
+	name := textCanonical(raw)
 	if name == "" {
-		name = "default"
+		return "default"
 	}
 	if !predictionTableNameIsClean(name) {
-		name = tableNameSanitizer.ReplaceAllString(name, "_")
+		var clean strings.Builder
+		for i, r := range name {
+			if r == utf8.RuneError || (r != '_' && r != '-' && !textNameRune(r)) || (i == 0 && unicode.IsMark(r)) {
+				r = '_'
+			}
+			clean.WriteRune(r)
+		}
+		name = clean.String()
 	}
-	if name == "" {
-		name = "default"
+	return textClip(name, predictionTableNameMax)
+}
+
+// resolveTableNameLocked sceglie il file di una tabella. Una che esiste soltanto
+// col nome ridotto di prima continua a rispondere da lì: cambiare la regola non
+// deve far sparire quello che era già stato addestrato.
+func (pm *PredictionManager) resolveTableNameLocked(raw string) (string, error) {
+	name := pm.sanitizeTableName(raw)
+	if textIsASCII(raw) {
+		return name, nil
 	}
-	if len(name) > 64 {
-		name = name[:64]
+	legacy := legacyTableNameSanitizer.ReplaceAllString(raw, "_")
+	if len(legacy) > predictionTableNameMax {
+		legacy = legacy[:predictionTableNameMax]
 	}
-	return name
+	if legacy == name {
+		return name, nil
+	}
+	if err := pm.ensureOnDiskLocked(); err != nil {
+		return "", err
+	}
+	if _, ok := pm.onDisk[name]; !ok {
+		if _, ok := pm.onDisk[legacy]; ok {
+			return legacy, nil
+		}
+	}
+	return name, nil
 }
 
 func (pm *PredictionManager) Get(table string) (*PredictionTable, error) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	pm.ensureTablesMapLocked()
-	name := pm.sanitizeTableName(table)
+	name, err := pm.resolveTableNameLocked(table)
+	if err != nil {
+		return nil, err
+	}
 	if existing, ok := pm.tables[name]; ok {
 		return existing, nil
 	}
@@ -93,7 +122,10 @@ func (pm *PredictionManager) GetExisting(table string) (*PredictionTable, bool, 
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	pm.ensureTablesMapLocked()
-	name := pm.sanitizeTableName(table)
+	name, err := pm.resolveTableNameLocked(table)
+	if err != nil {
+		return nil, false, err
+	}
 	if existing, ok := pm.tables[name]; ok {
 		return existing, true, nil
 	}

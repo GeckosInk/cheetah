@@ -32,7 +32,7 @@ anything else exposing ``send(line) -> Response``.
 
 from __future__ import annotations
 
-import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
@@ -91,8 +91,18 @@ RESERVED_FIELD_NAMES = frozenset(
     }
 )
 
-_FIELD_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
-_TABLE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+_MAX_TABLE_NAME_BYTES = 64
+
+
+def _is_name(text: str, punctuation: str) -> bool:
+    """Letters, marks and decimal digits of any script, as the server accepts them."""
+    if not text or unicodedata.category(text[0])[0] == "M":
+        return False
+    return all(
+        char in punctuation or unicodedata.category(char)[0] in "LM" or unicodedata.category(char) == "Nd"
+        for char in text
+    )
+
 
 DEFAULT_SCAN_LIMIT = 500
 
@@ -102,15 +112,15 @@ def _raise(what: str, response: Response) -> None:
 
 
 def _table(name: str) -> str:
-    text = str(name).strip()
-    if not text or not _TABLE_NAME.match(text) or len(text) > 64:
+    text = unicodedata.normalize("NFC", str(name).strip())
+    if not _is_name(text, "_-") or len(text.encode("utf-8")) > _MAX_TABLE_NAME_BYTES:
         raise CheetahError(f"cheetah record table name is invalid: {name!r}")
     return text
 
 
 def _field_name(name: str) -> str:
-    text = str(name).strip().lower()
-    if not _FIELD_NAME.match(text or ""):
+    text = unicodedata.normalize("NFC", unicodedata.normalize("NFC", str(name).strip()).lower())
+    if not _is_name(text, "_") or not text[0].isalpha():
         raise CheetahError(f"cheetah record field name is invalid: {name!r}")
     if text in RESERVED_FIELD_NAMES:
         raise CheetahError(

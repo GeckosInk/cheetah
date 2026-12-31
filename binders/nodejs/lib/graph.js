@@ -26,7 +26,7 @@
 const { CheetahError } = require('./client');
 const jobs = require('./jobs');
 const {
-    buildKeyValueCommand, decodePayload, encodeArgument, numericField, parseCursor,
+    buildKeyValueCommand, decodePayload, encodeTextArgument, numericField, parseCursor,
 } = require('./protocol');
 
 /** Hard server-side cap on `seeds=`; batching above it is the caller's job. */
@@ -276,7 +276,7 @@ function buildDescribeWords(words) {
 
 function buildCompareTexts(text, others) {
     return buildKeyValueCommand('GRAPH_WORDS compare', {
-        text: encodeArgument(text),
+        text: encodeTextArgument(text),
         with: encodeJsonArgument([...others]),
     });
 }
@@ -285,7 +285,7 @@ function wordSelector({ word = null, concept = null }) {
     if ((word === null) === (concept === null)) {
         throw new CheetahError('give exactly one of word and concept');
     }
-    return word === null ? { concept } : { word: encodeArgument(word) };
+    return word === null ? { concept } : { word: encodeTextArgument(word) };
 }
 
 function buildLearnedWords({ limit = null, ...selector }) {

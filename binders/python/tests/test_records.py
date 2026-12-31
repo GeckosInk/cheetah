@@ -28,6 +28,13 @@ class FieldSpecTests(unittest.TestCase):
         with self.assertRaises(CheetahError):
             records.field_spec("label:string")
 
+    def test_names_may_use_any_script(self) -> None:
+        self.assertEqual(records.field_spec("qualità:uint:4"), "qualità:uint:4")
+        self.assertEqual(records.field_spec("qualita\u0300:uint:4"), "qualità:uint:4")
+        for name in ("a\u202eb", "\u0301x", "1a"):
+            with self.assertRaises(CheetahError):
+                records.field_spec(f"{name}:uint:4")
+
     def test_refuses_a_field_name_that_would_collide_with_a_modifier(self) -> None:
         # In `RECORD set table=t key=k <field>=<value>` a field *is* an argument.
         for name in ("table", "key", "fields", "limit", "cursor"):

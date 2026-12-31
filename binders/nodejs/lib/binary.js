@@ -543,7 +543,7 @@ function decodeValue(body, cursor, widths, session) {
             const raw = body.subarray(cursor.at, cursor.at + length);
             cursor.at += length;
             if (kind === KIND.BYTES) return { bytes: raw, text: `x${raw.toString('hex')}` };
-            return { text: raw.toString('utf8') };
+            return { text: raw.toString('utf8'), wire: raw.toString('latin1') };
         }
         case KIND.UINT: {
             if (width === 0) width = widths.uint;
@@ -639,7 +639,9 @@ function decodeResponse(body, session = null, widths = DEFAULT_WIDTHS) {
         const text = key === 'value' && decoded.bytes ? decoded.bytes.toString('latin1') : decoded.text;
         if (key) fields[key] = text;
         else flags.push(text);
-        line += `,${key ? `${key}=` : ''}${text}`;
+        // The line is wire text, as a text socket would have delivered it.
+        const wire = decoded.wire !== undefined ? decoded.wire : text;
+        line += `,${key ? `${Buffer.from(key, 'utf8').toString('latin1')}=` : ''}${wire}`;
     }
 
     if (status === STATUS.ERROR) {

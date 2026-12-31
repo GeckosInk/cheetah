@@ -18,10 +18,12 @@ const (
 	graphTermCountPrefix    = graphTermMetadataPrefix + "c/"
 	graphTermDocumentPrefix = graphTermMetadataPrefix + "d/"
 	graphTermGramPrefix     = graphTermMetadataPrefix + "g/"
-	graphTermVersionKey     = graphTermMetadataPrefix + "version"
-	graphTermBuildingKey    = graphTermMetadataPrefix + "building"
-	graphTermNodeCountKey   = graphTermMetadataPrefix + "nodes"
-	graphTermMetadataV2     = "2"
+	// Parola senza accenti -> le grafie accentate che l'indice conosce.
+	graphTermFoldPrefix   = graphTermMetadataPrefix + "f/"
+	graphTermVersionKey   = graphTermMetadataPrefix + "version"
+	graphTermBuildingKey  = graphTermMetadataPrefix + "building"
+	graphTermNodeCountKey = graphTermMetadataPrefix + "nodes"
+	graphTermMetadataV2   = "2"
 
 	graphTermFuzzyTokenLimit = 8
 	graphTermGramScanLimit   = 256
@@ -47,6 +49,71 @@ func graphTermGramKey(gram string, token string) []byte {
 
 func graphTermGramScanPrefix(gram string) []byte {
 	return []byte(graphTermGramPrefix + graphEncodeSegment(gram) + "/")
+}
+
+func graphTermFoldScanPrefix(folded string) []byte {
+	return []byte(graphTermFoldPrefix + graphEncodeSegment(folded) + "/")
+}
+
+func graphTermFoldKey(folded string, token string) []byte {
+	return append(graphTermFoldScanPrefix(folded), graphEncodeSegment(token)...)
+}
+
+// graphTermSpellings elenca le altre grafie di una parola, quelle che differiscono
+// solo per accenti o legature: "equivoco" per "equìvoco" e viceversa. Quella
+// senza accenti si ricava, le altre stanno sotto `!f/`. Un indice scritto prima
+// che quelle righe esistessero ne trova meno finché un rebuild non le aggiunge.
+func (db *Database) graphTermSpellings(token string) ([]string, error) {
+	return db.graphSpellingsUnder(graphTermFoldScanPrefix(textFold(token)), token)
+}
+
+// graphTermCandidatesAnySpelling elenca i nodi che contengono una parola, con
+// qualunque accento sia scritta.
+func (db *Database) graphTermCandidatesAnySpelling(token string, limit int) ([]string, error) {
+	ids, err := db.graphTermCandidates(token, limit)
+	if err != nil || len(ids) >= limit {
+		return ids, err
+	}
+	spellings, err := db.graphTermSpellings(token)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		seen[id] = struct{}{}
+	}
+	for _, spelling := range spellings {
+		more, err := db.graphTermCandidates(spelling, limit)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range more {
+			if _, ok := seen[id]; !ok && len(ids) < limit {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids, nil
+}
+
+func (db *Database) graphSpellingsUnder(prefix []byte, word string) ([]string, error) {
+	var spellings []string
+	if folded := textFold(word); folded != word {
+		spellings = append(spellings, folded)
+	}
+	results, _, err := db.PairScanWithOptions(prefix, textMaxSpellings, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, result := range results {
+		payload, err := db.readValuePayload(result.Key)
+		if err != nil || len(payload) == 0 || string(payload) == word {
+			continue
+		}
+		spellings = append(spellings, string(payload))
+	}
+	return spellings, nil
 }
 
 func graphTermUniqueTrigrams(token string) []string {
@@ -125,8 +192,18 @@ func (db *Database) graphTermAdjustTokenCountLocked(token string, delta int64) e
 				return err
 			}
 		}
+		if folded := textFold(token); folded != token {
+			if _, err := db.graphUpsertPairPayload(graphTermFoldKey(folded, token), []byte(token), true); err != nil {
+				return err
+			}
+		}
 	}
 	if previous > 0 && next == 0 {
+		if folded := textFold(token); folded != token {
+			if _, err := db.graphDeletePairAndPayload(graphTermFoldKey(folded, token)); err != nil {
+				return err
+			}
+		}
 		for _, gram := range graphTermUniqueTrigrams(token) {
 			if _, err := db.graphDeletePairAndPayload(graphTermGramKey(gram, token)); err != nil {
 				return err

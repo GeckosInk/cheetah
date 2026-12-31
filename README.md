@@ -492,6 +492,23 @@ A value and a name are independent on purpose: `INSERT` returns a key, `PAIR_SET
 it, and either can be removed without the other. That is why there is no single "put" command, and
 why four different commands delete four different things.
 
+### Text and Unicode
+
+Commands are UTF-8. Only ASCII spaces separate arguments, so any other space is part of the text. Keys and
+payloads are bytes: stored, compared and returned exactly as sent, `GRAPH_QUERY` comparisons included.
+
+Words are handled as text. Free-text seeds and `GRAPH_WORDS` ignore case and the way an accent is encoded
+(`ì` as one character, or `i` plus an accent as in macOS file names). A word written without its accents
+still finds the accented one, a little lower: `equivoco` finds `equìvoco`, while `schön` and `schon` remain two
+words. Names of databases, exports, record tables, record fields and prediction tables may use letters of any script.
+
+For data written by an earlier version:
+
+- `GRAPH_TERM_INDEX action=rebuild` makes nodes already stored reachable without accents.
+- Teach accented words again to reach them without accents; repeating a lesson changes nothing else.
+
+Chinese, Japanese and Thai text is not split into words: a run of letters counts as one word.
+
 ### Session and database scope
 
 Handled in the front-ends ([`src/main.go`](src/main.go), [`src/server.go`](src/server.go)) rather

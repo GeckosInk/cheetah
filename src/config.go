@@ -868,7 +868,7 @@ func databaseSettingMap(cfg DatabaseConfig) map[string]any {
 // Un nome è un pezzo di percorso: senza questo controllo "../../etc" apriva un
 // database fuori da data_dir.
 func validateDatabaseName(name string) error {
-	name = strings.TrimSpace(name)
+	name = protocolTrim(name)
 	if name == "" {
 		return fmt.Errorf("missing database name")
 	}
@@ -883,13 +883,8 @@ func validateDatabaseName(name string) error {
 	if strings.HasPrefix(name, discardedDatabasePrefix) || strings.HasPrefix(name, restoredDatabasePrefix) {
 		return fmt.Errorf("invalid database name %q", name)
 	}
-	for _, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '_' || r == '-' || r == '.':
-		default:
-			return fmt.Errorf("invalid database name %q", name)
-		}
+	if !textValidName(name, "_-.") {
+		return fmt.Errorf("invalid database name %q", name)
 	}
 	return nil
 }
@@ -902,7 +897,7 @@ func parseDatabaseTarget(arg string) (string, *DatabaseOverrides, error) {
 		return "", nil, fmt.Errorf("missing database name")
 	}
 	tokens := strings.Fields(arg)
-	name := tokens[0]
+	name := textCanonical(tokens[0])
 	if err := validateDatabaseName(name); err != nil {
 		return "", nil, err
 	}

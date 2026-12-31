@@ -194,3 +194,37 @@ test('assertUnreservedKey rejects the server reserved prefixes', () => {
     assert.throws(() => assertUnreservedKey('idx/whatever'), /reserved namespace/);
     assert.throws(() => assertUnreservedKey(''), /must not be empty/);
 });
+
+test('a command line is UTF-8 on the wire, and a payload is sent as spelled', () => {
+    const { fromWire, toWire, wireLine } = require('../lib/protocol');
+    const bytes = (line) => Buffer.from(wireLine(line), 'latin1').toString('utf8');
+    assert.equal(bytes('GRAPH_NODE_SET id=equìvoco'), 'GRAPH_NODE_SET id=equìvoco');
+    assert.equal(bytes('GRAPH_NODE_SET id=東京'), 'GRAPH_NODE_SET id=東京');
+    // U+010A cut to one byte is a newline: it ended the command early.
+    assert.ok(!wireLine('GRAPH_NODE_SET id=a\u010ab').includes('\n'));
+    // The caller already spelled these bytes.
+    const payload = `INSERT:4 ${toWire('è東').slice(0, 4)}`;
+    assert.equal(wireLine(payload), payload);
+    assert.equal(bytes('INSERT 東'), 'INSERT 東');
+    assert.equal(fromWire(toWire('equìvoco 東')), 'equìvoco 東');
+});
+
+test('response fields are text while a payload stays bytes', () => {
+    const { toWire } = require('../lib/protocol');
+    const wire = toWire('SUCCESS,node_set,id=equìvoco,value=è,東');
+    const parsed = parseResponse(wire);
+    assert.equal(parsed.fields.id, 'equìvoco');
+    assert.equal(parsed.fields.value, toWire('è,東'));
+    assert.equal(parseResponse(toWire('ERROR,unknown_field:qualità')).error, 'unknown_field:qualità');
+    // Not UTF-8: left as the bytes it is.
+    assert.equal(parseResponse('SUCCESS,id=\xec').fields.id, '\xec');
+    // A line that is already text is not decoded twice.
+    assert.equal(parseResponse('SUCCESS,id=Ã¬', { wire: false }).fields.id, 'Ã¬');
+});
+
+test('keys above U+00FF are encoded instead of cut to their low byte', () => {
+    assert.notEqual(String(encodeArgument('p:東')), String(encodeArgument('p:q')));
+    assert.deepEqual(encodeArgument('p:東'), encodeArgument(Buffer.from('p:東', 'utf8')));
+    // Up to U+00FF a string is one byte per character, as scans return keys.
+    assert.deepEqual(encodeArgument('p:\xec'), encodeArgument(Buffer.from([0x70, 0x3a, 0xec])));
+});

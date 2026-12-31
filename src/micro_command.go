@@ -241,12 +241,12 @@ func splitMicroArgs(raw string) microArgs {
 // cutMicroTarget è la metà economica di splitMicroArgs, per chi deve sapere solo
 // su cosa agisce il comando.
 func cutMicroTarget(raw string) (target, rest string) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := protocolTrim(raw)
 	first, rest, _ := strings.Cut(trimmed, " ")
 	if strings.Contains(first, "=") {
 		return "", trimmed
 	}
-	return strings.ToLower(first), strings.TrimSpace(rest)
+	return strings.ToLower(first), protocolTrim(rest)
 }
 
 // microParseBytes decodifica un valore binario del dialetto micro: "x"+hex,

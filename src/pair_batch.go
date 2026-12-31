@@ -164,8 +164,5 @@ func pairPutBatchReason(errStr string) string {
 // (batch.go), che ha lo stesso `first_error=`.
 func sanitizeResponseToken(reason string) string {
 	replaced := strings.NewReplacer(",", ";", " ", "_", "\n", "_", "\r", "_").Replace(reason)
-	if len(replaced) > 120 {
-		return replaced[:120]
-	}
-	return replaced
+	return textClip(replaced, 120)
 }

@@ -28,7 +28,7 @@
 // connection and coalesces bursts of the same command into `BATCH` on its own.
 // `CheetahClient` wires it in by default — see `autoBatch` in client.js.
 
-const { parseResponse } = require('./protocol');
+const { fromWire, isTextWire, parseResponse, toWire } = require('./protocol');
 
 // client.js requires this module to wire auto-batching into CheetahClient, so
 // requiring it back at load time would hand us a half-built module object.
@@ -170,8 +170,11 @@ function buildBatch(command, items, options = {}) {
  * case — the server switches the whole array to base64 and says so in
  * `results_encoding=`; decoding it as latin1 then gives back the exact bytes
  * that were on the wire, which is the encoding the socket itself uses.
+ *
+ * Otherwise the lines are text. `wire: true` asks for the wire spelling instead,
+ * which is what a caller that expects a socket response must be given.
  */
-function decodeResultLines(fields) {
+function decodeResultLines(fields, { wire = false } = {}) {
     const payload = fields && fields.payload;
     if (!payload) return [];
     const decoded = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
@@ -179,8 +182,14 @@ function decodeResultLines(fields) {
     const base64Lines = (fields.results_encoding || '') === 'base64';
     return decoded.map((line) => {
         if (line === null || line === undefined) return null;
-        return base64Lines ? Buffer.from(String(line), 'base64').toString('latin1') : String(line);
+        if (base64Lines) return Buffer.from(String(line), 'base64').toString('latin1');
+        return wire ? toWire(String(line)) : String(line);
     });
+}
+
+/** One line of a `JOB results` page: text, unless the page had to go as base64. */
+function parsePageLine(page, line) {
+    return parseResponse(line, { wire: page.response.fields.results_encoding === 'base64' });
 }
 
 /**
@@ -188,8 +197,9 @@ function decodeResultLines(fields) {
  * response. `results` holds one parsed response per item, `null` where the item
  * never ran (an early abort with `continueOnError: false`).
  */
-function parseBatchResponse(response, { target = null } = {}) {
-    const lines = decodeResultLines(response.fields);
+function parseBatchResponse(response, { target = null, wire = false } = {}) {
+    const lines = decodeResultLines(response.fields, { wire });
+    const wireLines = wire || response.fields.results_encoding === 'base64';
     return {
         target: response.fields.target || target,
         requested: Number(response.fields.requested || 0),
@@ -197,7 +207,7 @@ function parseBatchResponse(response, { target = null } = {}) {
         failed: Number(response.fields.failed || 0),
         firstError: response.fields.first_error || null,
         lines,
-        results: lines.map((line) => (line === null ? null : parseResponse(line))),
+        results: lines.map((line) => (line === null ? null : parseResponse(line, { wire: wireLines }))),
         response,
     };
 }
@@ -281,7 +291,7 @@ async function runBatchAsync(conn, command, items, options = {}) {
                 const page = await jobs.results(conn, jobId, { from: consumed, limit: pageSize });
                 if (page.lines.length === 0) break;
                 page.lines.forEach((text, offset) => {
-                    onResult(parseResponse(text), consumed + offset);
+                    onResult(parsePageLine(page, text), consumed + offset);
                 });
                 consumed = page.next;
             }
@@ -295,7 +305,7 @@ async function runBatchAsync(conn, command, items, options = {}) {
                 for (;;) {
                     const page = await jobs.results(conn, jobId, { from: consumed, limit: pageSize });
                     if (page.lines.length === 0) break;
-                    page.lines.forEach((text, offset) => onResult(parseResponse(text), consumed + offset));
+                    page.lines.forEach((text, offset) => onResult(parsePageLine(page, text), consumed + offset));
                     consumed = page.next;
                 }
             }
@@ -377,6 +387,12 @@ class CommandBatcher {
     submit(line) {
         if (!this.enabled) return this.send(line);
         const [command, args] = splitCommandLine(line);
+        // Items travel as JSON, which is UTF-8: a payload that is not has no
+        // spelling there and goes on its own.
+        if (!isTextWire(args)) {
+            this.#flush();
+            return this.send(line);
+        }
         if (!this.#batchable(command)) {
             this.#flush();
             return this.send(line);
@@ -482,7 +498,7 @@ class CommandBatcher {
         this.stats.batched += pending.length;
         let line;
         try {
-            line = buildBatch(command, pending.map((entry) => entry.args), { continueOnError: true });
+            line = buildBatch(command, pending.map((entry) => fromWire(entry.args)), { continueOnError: true });
         } catch (error) {
             for (const entry of pending) entry.reject(error);
             return;
@@ -497,7 +513,7 @@ class CommandBatcher {
                     for (const entry of pending) entry.reject(error);
                     return;
                 }
-                const parsed = parseBatchResponse(response, { target: command });
+                const parsed = parseBatchResponse(response, { target: command, wire: true });
                 pending.forEach((entry, index) => {
                     const item = parsed.results[index];
                     if (item) entry.resolve(item);

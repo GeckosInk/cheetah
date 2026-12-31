@@ -224,3 +224,26 @@ test('a batch the server refuses rejects every caller in it', async () => {
     const pending = [batcher.submit('PAIR_SET ctx:a 1'), batcher.submit('PAIR_SET ctx:b 2')];
     await assert.rejects(Promise.all(pending), /batch_too_many_items/);
 });
+
+test('a coalesced write carries the text itself, and bytes that are not text go alone', async () => {
+    const { toWire } = require('../lib/protocol');
+    const sent = [];
+    const batcher = new CommandBatcher(async (line) => {
+        sent.push(line);
+        if (!line.startsWith('BATCH')) return parseResponse('SUCCESS,inserted');
+        const results = itemsOf(line).map((item) => `SUCCESS,size=1,value=${item}`);
+        return parseResponse(`SUCCESS,command=BATCH,target=INSERT,requested=${results.length},` +
+            `applied=${results.length},failed=0,payload=${Buffer.from(JSON.stringify(results)).toString('base64')}`);
+    }, { threshold: 1 });
+    const answers = await Promise.all([
+        batcher.submit(`INSERT ${toWire('equìvoco')}`),
+        batcher.submit(`INSERT ${toWire('東京')}`),
+        batcher.submit('INSERT \xec\xff'),
+    ]);
+    const batches = sent.filter((line) => line.startsWith('BATCH'));
+    assert.deepEqual(batches.flatMap(itemsOf), ['equìvoco', '東京']);
+    assert.ok(sent.includes('INSERT \xec\xff'));
+    // Each caller reads what a socket would have delivered.
+    assert.equal(answers[0].fields.value, toWire('equìvoco'));
+    assert.equal(answers[1].fields.value, toWire('東京'));
+});

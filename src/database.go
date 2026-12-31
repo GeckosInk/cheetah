@@ -1682,7 +1682,7 @@ func (db *Database) tryWriteGate() bool {
 
 // ExecuteCommand analizza ed esegue un comando.
 func (db *Database) ExecuteCommand(line string) (string, error) {
-	trimmed := strings.TrimSpace(line)
+	trimmed := protocolTrim(line)
 	if trimmed == "" {
 		return "ERROR,empty_command", nil
 	}
@@ -1820,7 +1820,7 @@ func (db *Database) ExecuteCommand(line string) (string, error) {
 			response = "ERROR,pair_scan_requires_prefix"
 			break
 		}
-		fields := strings.Fields(args)
+		fields := protocolFields(args)
 		if len(fields) == 0 {
 			response = "ERROR,pair_scan_requires_prefix"
 			break
@@ -1853,7 +1853,7 @@ func (db *Database) ExecuteCommand(line string) (string, error) {
 			response = "ERROR,pair_reduce_requires_args"
 			break
 		}
-		fields := strings.Fields(args)
+		fields := protocolFields(args)
 		mode, prefix, limit, cursor, includeHidden, errResp, parseErr := parsePairReduceArgs(fields)
 		if errResp != "" {
 			response = errResp
@@ -1869,7 +1869,7 @@ func (db *Database) ExecuteCommand(line string) (string, error) {
 			response = "ERROR,pair_summary_requires_prefix"
 			break
 		}
-		fields := strings.Fields(args)
+		fields := protocolFields(args)
 		if len(fields) == 0 {
 			response = "ERROR,pair_summary_requires_prefix"
 			break
@@ -3905,7 +3905,7 @@ func (db *Database) handleClusterGossip(args string) (string, error) {
 }
 
 func parseKeyValueArgs(raw string) map[string]string {
-	fields := strings.Fields(raw)
+	fields := protocolFields(raw)
 	result := make(map[string]string, len(fields))
 	for _, field := range fields {
 		key, val, ok := strings.Cut(field, "=")
@@ -3913,7 +3913,7 @@ func parseKeyValueArgs(raw string) map[string]string {
 			continue
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
-		result[key] = strings.TrimSpace(val)
+		result[key] = val
 	}
 	return result
 }
@@ -4114,14 +4114,14 @@ func (db *Database) applyForkTransferPayload(payload *forkTransferPayload) error
 func summarizeArg(arg string) string {
 	trimmed := strings.TrimSpace(arg)
 	if len(trimmed) > 120 {
-		return trimmed[:117] + "..."
+		return textClip(trimmed, 117) + "..."
 	}
 	return trimmed
 }
 
 func summarizeResponse(resp string) string {
 	if len(resp) > 160 {
-		return resp[:157] + "..."
+		return textClip(resp, 157) + "..."
 	}
 	return resp
 }

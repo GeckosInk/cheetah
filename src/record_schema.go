@@ -30,11 +30,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -125,8 +126,11 @@ var recordReservedNames = map[string]struct{}{
 	"type": {}, "bytes": {}, "width": {}, "name": {}, "id": {},
 }
 
-var recordFieldNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
-var recordTableNamePattern = regexp.MustCompile(`^[A-Za-z0-9_\-]+$`)
+// recordFieldKey è la forma sotto cui un campo si dichiara e si cerca: minuscola e
+// canonica, così "Qualità" scritto con l'accento separato è lo stesso campo.
+func recordFieldKey(raw string) string {
+	return textCanonical(strings.ToLower(textCanonical(strings.TrimSpace(raw))))
+}
 
 // RecordField è un campo dello schema. Offset e Width sono in byte e, per Offset,
 // immutabili per tutta la vita del campo (vedi il commento in testa al file).
@@ -188,14 +192,14 @@ func validateRecordFieldWidth(kind recordFieldKind, width int) error {
 }
 
 func validateRecordFieldName(raw string) (string, error) {
-	name := strings.ToLower(strings.TrimSpace(raw))
+	name := recordFieldKey(raw)
 	if name == "" {
 		return "", fmt.Errorf("field_name_cannot_be_empty")
 	}
 	if len(name) > recordMaxNameLen {
 		return "", fmt.Errorf("field_name_too_long")
 	}
-	if !recordFieldNamePattern.MatchString(name) {
+	if first, _ := utf8.DecodeRuneInString(name); !unicode.IsLetter(first) || !textValidName(name, "_") {
 		return "", fmt.Errorf("invalid_field_name:%s", name)
 	}
 	if _, reserved := recordReservedNames[name]; reserved {
@@ -205,14 +209,14 @@ func validateRecordFieldName(raw string) (string, error) {
 }
 
 func validateRecordTableName(raw string) (string, error) {
-	name := strings.TrimSpace(raw)
+	name := textCanonical(strings.TrimSpace(raw))
 	if name == "" {
 		return "", fmt.Errorf("record_table_name_required")
 	}
 	if len(name) > recordMaxTableLen {
 		return "", fmt.Errorf("record_table_name_too_long")
 	}
-	if !recordTableNamePattern.MatchString(name) {
+	if !textValidName(name, "_-") {
 		return "", fmt.Errorf("invalid_record_table_name:%s", name)
 	}
 	return name, nil
@@ -331,6 +335,9 @@ func (s *RecordSchema) dropField(name string) bool {
 }
 
 func (s *RecordSchema) fieldByName(name string) *RecordField {
+	if !textIsASCII(name) {
+		name = recordFieldKey(name)
+	}
 	for idx := range s.Fields {
 		if s.Fields[idx].Name == name {
 			return &s.Fields[idx]

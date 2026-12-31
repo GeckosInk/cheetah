@@ -52,7 +52,7 @@ func parseTransferRequest(command, args string) (transferRequest, error) {
 		case i == 0 || !ok:
 			rest = append(rest, token)
 		case key == "file":
-			req.file = value
+			req.file = textCanonical(value)
 		case key == force:
 			if value != "0" && value != "1" {
 				return req, fmt.Errorf("invalid_%s:%s", force, value)

@@ -27,7 +27,7 @@
 
 const net = require('net');
 const { EventEmitter } = require('events');
-const { buildCommand, parseResponse } = require('./protocol');
+const { buildCommand, parseResponse, wireLine } = require('./protocol');
 const binaryCodec = require('./binary');
 
 const DEFAULTS = Object.freeze({
@@ -108,7 +108,7 @@ class CheetahClient extends EventEmitter {
         // Required here rather than at module scope: batch.js reaches back for
         // CheetahError, and two top-level requires would deadlock the cycle.
         const { createAutoBatcher } = require('./batch');
-        this.batcher = createAutoBatcher((line) => this.sendDirect(line), this.options.autoBatch || {});
+        this.batcher = createAutoBatcher((line) => this.#enqueue(line), this.options.autoBatch || {});
     }
 
     get pendingCount() {
@@ -417,7 +417,7 @@ class CheetahClient extends EventEmitter {
 
     #writeNow(line) {
         return new Promise((resolve, reject) => {
-            this.#dispatch({ line, resolve, reject, timer: null });
+            this.#dispatch({ line: wireLine(line), resolve, reject, timer: null });
         });
     }
 
@@ -431,14 +431,20 @@ class CheetahClient extends EventEmitter {
      */
     async send(line) {
         if (this.closing) throw new CheetahError('cheetah client is closed', { command: line });
-        if (String(line).includes('\n')) {
+        const wire = wireLine(line);
+        if (wire.includes('\n')) {
             throw new CheetahError('cheetah command must not contain a newline', { command: line });
         }
-        return this.batcher.submit(String(line));
+        return this.batcher.submit(wire);
     }
 
     /** `send` with auto-batching bypassed. The batcher itself writes through here. */
     async sendDirect(line) {
+        return this.#enqueue(wireLine(line));
+    }
+
+    /** Queue a line that is already wire text. */
+    async #enqueue(line) {
         if (this.closing) throw new CheetahError('cheetah client is closed', { command: line });
         if (!this.connected) await this.connect();
         return new Promise((resolve, reject) => {

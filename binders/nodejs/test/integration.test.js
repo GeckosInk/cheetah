@@ -93,6 +93,42 @@ test('cheetah binder round-trip', { skip: ENABLED ? false : 'set CHEETAH_INTEGRA
         assert.deepEqual(await kv.getJson(pool, 'k:accents'), { name: 'Café Ünicode — ok' });
     });
 
+    await t.test('text of any script means the same in both transports, alone or in a burst', async () => {
+        const graph = require('../lib/graph');
+        const records = require('../lib/records');
+        for (const binary of [false, true]) {
+            const conn = new CheetahPool({ port, size: 1, database, databaseOptions: { pair_bytes: 2 }, binary });
+            await conn.connect();
+            try {
+                const id = `equìvoco-${binary}`;
+                await graph.setNode(conn, { id, labels: ['città', '東京'] });
+                const found = await graph.getNodes(conn, [id]);
+                assert.deepEqual(found.get(id).labels, ['città', '東京']);
+
+                const names = Array.from({ length: 40 }, (unused, index) => `perché 東京 ${index}`);
+                await Promise.all(names.map((name, index) =>
+                    kv.putJson(conn, `u:${binary}:${index}`, { name }, { upsert: true })));
+                for (const index of [0, 20, 39]) {
+                    assert.deepEqual(await kv.getJson(conn, `u:${binary}:${index}`), { name: names[index] });
+                }
+                const burst = await Promise.all(names.map((unused, index) => kv.getJson(conn, `u:${binary}:${index}`)));
+                assert.deepEqual(burst.map((row) => row.name), names);
+
+                // Two keys that used to be cut down to the same byte.
+                await kv.putValue(conn, `s:${binary}:東`, 'east', { upsert: true });
+                await kv.putValue(conn, `s:${binary}:q`, 'latin', { upsert: true });
+                assert.equal(await kv.getValue(conn, `s:${binary}:東`), 'east');
+
+                const table = `città_${binary}`;
+                await records.define(conn, table, ['qualità:string:16']);
+                await records.setRow(conn, table, 'perché', { qualità: 'più 東' });
+                assert.equal((await records.getRow(conn, table, 'perché')).qualità, 'più 東');
+            } finally {
+                await conn.close();
+            }
+        }
+    });
+
     await t.test('an upsert edits in place and keeps the absolute key', async () => {
         const first = await kv.putValue(pool, 'k:edit', 'one', { upsert: true });
         const second = await kv.putValue(pool, 'k:edit', 'two-longer', { upsert: true });
