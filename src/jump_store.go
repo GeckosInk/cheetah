@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"time"
 )
 
 var errJumpNodeMissing = errors.New("jump_node_missing")
@@ -219,16 +223,17 @@ func (db *Database) sharedJump(id uint32) (*JumpNode, error) {
 }
 
 func (db *Database) loadJumpFromIndexLocked(id uint32) (*JumpNode, error) {
-	offsetBuf := make([]byte, 8)
-	pos := idToIndex(id)
-	if _, err := db.jumpIndexFile.ReadAt(offsetBuf, pos); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, fmt.Errorf("jump %d missing: %w", id, errJumpNodeMissing)
+	offsetRaw, waiting := db.jumpBuffer.index[id]
+	if !waiting {
+		offsetBuf := make([]byte, 8)
+		if _, err := db.jumpIndexFile.ReadAt(offsetBuf, idToIndex(id)); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, fmt.Errorf("jump %d missing: %w", id, errJumpNodeMissing)
+			}
+			return nil, err
 		}
-		return nil, err
+		offsetRaw = binary.BigEndian.Uint64(offsetBuf)
 	}
-
-	offsetRaw := binary.BigEndian.Uint64(offsetBuf)
 	// Index stores offset+1 so zero stays reserved for "missing".
 	if offsetRaw == 0 {
 		// Backward compatibility: the very first jump written before offset+1 encoding
@@ -236,10 +241,110 @@ func (db *Database) loadJumpFromIndexLocked(id uint32) (*JumpNode, error) {
 		if id != 1 || db.jumpDataEnd == 0 {
 			return nil, fmt.Errorf("jump %d missing: %w", id, errJumpNodeMissing)
 		}
-		return decodeJumpAt(db.jumpDataFile, 0, id)
+		offsetRaw = 1
 	}
 
-	return decodeJumpAt(db.jumpDataFile, int64(offsetRaw-1), id)
+	offset := int64(offsetRaw - 1)
+	if flushed := db.jumpDataEnd - int64(len(db.jumpBuffer.data)); offset >= flushed {
+		return decodeJumpAt(bytes.NewReader(db.jumpBuffer.data), offset-flushed, id)
+	}
+	return decodeJumpAt(db.jumpDataFile, offset, id)
+}
+
+// jumpWriteBuffer raccoglie le scritture sui due file dei jump. Un nome nuovo ne
+// crea uno o due, e ognuno costava due pwrite da poche decine di byte: un quinto
+// del caricamento di un grafo.
+//
+// L'ordine su disco resta quello di prima, il jump e poi la voce del trie che lo
+// indica: i file dei nodi chiamano flushJumps prima di ogni loro scrittura
+// (ManagedFileOptions.BeforeWrite). Ciò che nessun nodo fa uscire, come la
+// riscrittura di un jump esistente, esce entro jumpFlushInterval: la stessa
+// attesa che ha già il settore di un nodo. Tutto è protetto da jumpMu.
+type jumpWriteBuffer struct {
+	data  []byte            // coda di jumps.bin non ancora scritta
+	index map[uint32]uint64 // id -> valore della sua casella in index.bin
+	// dirty evita jumpMu a chi scarica quando non c'è niente da scaricare. Torna
+	// falso solo a scrittura riuscita, quindi chi lo trova vero aspetta quella.
+	dirty atomic.Bool
+}
+
+const (
+	jumpFlushInterval  = 25 * time.Millisecond
+	jumpBufferMaxBytes = 256 << 10
+	jumpBufferMaxIndex = 8192
+)
+
+// queueJumpLocked mette in coda una casella dell'indice, con il record che indica
+// se è nuovo.
+func (db *Database) queueJumpLocked(id uint32, slot uint64, record []byte) error {
+	buffer := &db.jumpBuffer
+	if buffer.index == nil {
+		buffer.index = make(map[uint32]uint64)
+	}
+	buffer.data = append(buffer.data, record...)
+	db.jumpDataEnd += int64(len(record))
+	buffer.index[id] = slot
+	if len(buffer.data) >= jumpBufferMaxBytes || len(buffer.index) >= jumpBufferMaxIndex {
+		buffer.dirty.Store(true)
+		return db.flushJumpsLocked()
+	}
+	if !buffer.dirty.Swap(true) {
+		db.scheduleJumpFlush()
+	}
+	return nil
+}
+
+func (db *Database) scheduleJumpFlush() {
+	time.AfterFunc(jumpFlushInterval, func() {
+		if err := db.flushJumps(); err != nil {
+			logErrorf("jump flush of %s: %v", db.name, err)
+			db.scheduleJumpFlush()
+		}
+	})
+}
+
+// flushJumps dà al sistema operativo tutti i jump scritti finora.
+func (db *Database) flushJumps() error {
+	if !db.jumpBuffer.dirty.Load() {
+		return nil
+	}
+	db.jumpMu.Lock()
+	defer db.jumpMu.Unlock()
+	return db.flushJumpsLocked()
+}
+
+// flushJumpsLocked scrive prima i record e poi l'indice che li rende
+// raggiungibili. Se fallisce la coda resta com'è, e riscriverla è innocuo.
+func (db *Database) flushJumpsLocked() error {
+	buffer := &db.jumpBuffer
+	if !buffer.dirty.Load() || db.jumpDataFile == nil {
+		return nil
+	}
+	if len(buffer.data) > 0 {
+		if _, err := db.jumpDataFile.WriteAt(buffer.data, db.jumpDataEnd-int64(len(buffer.data))); err != nil {
+			return err
+		}
+	}
+	ids := make([]uint32, 0, len(buffer.index))
+	for id := range buffer.index {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	run := make([]byte, 0, 8*len(ids))
+	for i, id := range ids {
+		run = binary.BigEndian.AppendUint64(run, buffer.index[id])
+		if i+1 < len(ids) && ids[i+1] == id+1 {
+			continue
+		}
+		if _, err := db.jumpIndexFile.WriteAt(run, idToIndex(id)+8-int64(len(run))); err != nil {
+			return err
+		}
+		run = run[:0]
+	}
+	buffer.data = buffer.data[:0]
+	clear(buffer.index)
+	buffer.dirty.Store(false)
+	return nil
 }
 
 func (db *Database) writeJump(node *JumpNode) error {
@@ -278,19 +383,8 @@ func (db *Database) writeJumpLocked(node *JumpNode) error {
 	offset += 8
 	binary.BigEndian.PutUint32(buf[offset:], node.NextTableID)
 
-	// Il file dei dati è append-only: la coda è nota in memoria e non va
-	// richiesta al filesystem a ogni scrittura (era una Seek per jump).
-	dataOffset := db.jumpDataEnd
-	written, err := db.jumpDataFile.WriteAt(buf, dataOffset)
-	if err != nil {
-		return err
-	}
-	db.jumpDataEnd = dataOffset + int64(written)
-
-	offsetBuf := make([]byte, 8)
 	// Store offset+1 so zero stays reserved for "missing".
-	binary.BigEndian.PutUint64(offsetBuf, uint64(dataOffset)+1)
-	if _, err := db.jumpIndexFile.WriteAt(offsetBuf, idToIndex(node.ID)); err != nil {
+	if err := db.queueJumpLocked(node.ID, uint64(db.jumpDataEnd)+1, buf); err != nil {
 		return err
 	}
 	db.jumpNodes.Load().put(node.clone())
@@ -305,7 +399,7 @@ func (db *Database) deleteJump(id uint32) error {
 		return err
 	}
 
-	if err := db.zeroJumpIndexLocked(id); err != nil {
+	if err := db.queueJumpLocked(id, 0, nil); err != nil {
 		return err
 	}
 	db.jumpNodes.Load().drop(id)
@@ -354,11 +448,12 @@ func (db *Database) ensureJumpStoreLocked() error {
 	return nil
 }
 
-// closeJumpStore rilascia gli handle allo spegnimento. I dati sono già nel page
-// cache del sistema: come prima, non c'è fsync per singolo jump.
-func (db *Database) closeJumpStore() {
+// closeJumpStore scrive ciò che resta in coda e rilascia gli handle allo
+// spegnimento. Non c'è fsync per singolo jump.
+func (db *Database) closeJumpStore() error {
 	db.jumpMu.Lock()
 	defer db.jumpMu.Unlock()
+	err := db.flushJumpsLocked()
 	if db.jumpDataFile != nil {
 		db.jumpDataFile.Close()
 		db.jumpDataFile = nil
@@ -369,6 +464,7 @@ func (db *Database) closeJumpStore() {
 	}
 	db.jumpNodes.Store(nil)
 	db.jumpStoreReady = false
+	return err
 }
 
 // jumpLegacyFilesPresent dice se la cartella contiene ancora jump nel formato a
@@ -439,12 +535,6 @@ func (db *Database) deleteLegacyJumpFileLocked(id uint32) error {
 		return err
 	}
 	return nil
-}
-
-func (db *Database) zeroJumpIndexLocked(id uint32) error {
-	zero := make([]byte, 8)
-	_, err := db.jumpIndexFile.WriteAt(zero, idToIndex(id))
-	return err
 }
 
 func idToIndex(id uint32) int64 {

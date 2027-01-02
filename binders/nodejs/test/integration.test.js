@@ -223,6 +223,12 @@ test('cheetah binder round-trip', { skip: ENABLED ? false : 'set CHEETAH_INTEGRA
         const ranked = hits.filter((hit) => hit.id.startsWith('mdoc'));
         assert.equal(ranked[0].id, 'mdoc1', 'the document both seeds reach ranks first');
         assert.equal(ranked[0].sourceCount, 2);
+
+        await graph.setEdge(pool, { from: 'wapple', to: 'kfruit', type: 'kind' });
+        const { suggestions, peers } = await graph.suggest(pool, { id: 'wpear', types: ['kind'] });
+        assert.equal(peers, 1);
+        assert.deepEqual(suggestions.map(({ type, id, support, peers: voters }) => ({ type, id, support, voters })),
+            [{ type: 'kind', id: 'kfruit', support: 1, voters: ['wapple'] }]);
     });
 
     await t.test('joined answer projection, continuation and exact count work in both transports', async () => {

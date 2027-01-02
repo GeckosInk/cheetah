@@ -910,3 +910,78 @@ func TestGraphSimilarRelationProfile(t *testing.T) {
 		t.Fatalf("expected same-direction evidence to break the tie: %+v", matches)
 	}
 }
+
+// Un nodo raggiunto per due strade dallo stesso seme vale più di uno raggiunto per
+// una sola, a pari cammino migliore. Un giro che torna indietro non è una strada.
+func TestGraphRecallReinforcesDistinctRoutes(t *testing.T) {
+	db := newRecallTestDB(t)
+	for _, spec := range []string{
+		"from=seed to=m1", "from=seed to=m2", "from=seed to=m3",
+		"from=m1 to=zz", "from=m2 to=zz", "from=m3 to=aa", "from=m3 to=aa2", "from=aa to=tail",
+	} {
+		assertCommandPrefix(t, db, "GRAPH_EDGE_SET "+spec+" type=r", "SUCCESS")
+	}
+	ask := func(hops int) map[string]graphRecallAssociation {
+		t.Helper()
+		out := make(map[string]graphRecallAssociation)
+		for _, item := range recallPayload(t, assertCommandPrefix(t, db, fmt.Sprintf("GRAPH_RECALL seeds=seed hops=%d precision=0.01 cache=off", hops), "SUCCESS")).Associations {
+			out[item.ID] = item
+		}
+		return out
+	}
+	two := ask(2)
+	best := graphRecallDefaultDecay * graphRecallDefaultDecay
+	if got := two["aa"].Score; got != graphRoundConfidence(best) {
+		t.Fatalf("a single route must keep seed × decay × edge: %v, want %v", got, best)
+	}
+	want := graphRoundConfidence(best + (1-best)*graphRecallReinforcement*best)
+	if got := two["zz"]; got.Score != want || got.Sources[0].Activation != graphRoundConfidence(best) {
+		t.Fatalf("two routes: %+v, want score %v over activation %v", got, want, best)
+	}
+	// m3 → aa → m3 e m3 → aa → tail → aa tornano sui propri passi.
+	deep := ask(4)
+	for _, id := range []string{"aa", "aa2", "m3", "tail"} {
+		if item := deep[id]; item.Score != item.Sources[0].Activation {
+			t.Fatalf("%s was reinforced by its own echo: %+v", id, item)
+		}
+	}
+	if got := ask(1)["m1"].Score; got != graphRoundConfidence(graphRecallDefaultDecay) {
+		t.Fatalf("one hop must stay exact: %v", got)
+	}
+}
+
+// Le correzioni ricordate valgono finché l'indice non cambia: una parola nuova, una
+// frequenza diversa o un nodo cancellato si vedono subito.
+func TestGraphTermRepairsFollowTheIndex(t *testing.T) {
+	db := newRecallTestDB(t)
+	first := func() string {
+		t.Helper()
+		matches, err := db.graphTermRepairs("elephnt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		words := make([]string, len(matches))
+		for i := range matches {
+			words[i] = matches[i].Token
+		}
+		return strings.Join(words, ",")
+	}
+	if got := first(); got != "" {
+		t.Fatalf("empty index repaired to %q", got)
+	}
+	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=animal:elephant", "SUCCESS")
+	if got := first(); got != "elephant" {
+		t.Fatalf("after insert: %q", got)
+	}
+	before, _ := db.graphTermRepairs("elephnt")
+	assertCommandPrefix(t, db, "GRAPH_NODE_SET id=statue:elephant", "SUCCESS")
+	after, _ := db.graphTermRepairs("elephnt")
+	if before[0].Frequency == after[0].Frequency {
+		t.Fatalf("stale frequency: %+v / %+v", before, after)
+	}
+	assertCommandPrefix(t, db, "GRAPH_NODE_DEL id=animal:elephant", "SUCCESS")
+	assertCommandPrefix(t, db, "GRAPH_NODE_DEL id=statue:elephant", "SUCCESS")
+	if got := first(); got != "" {
+		t.Fatalf("after delete: %q", got)
+	}
+}

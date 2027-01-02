@@ -1268,18 +1268,23 @@ func (store *graphCacheStore) linksOf(nodeID string, limit int, class int) []gra
 // scoperta: contarlo faceva rinforzare i ricordi da soli, anche dopo che il
 // grafo aveva smesso di dirli.
 func (run *graphRecallRun) discovered(nodeID string, seed string) (string, float64, bool) {
-	path := run.path(nodeID, seed)
-	if len(path) == 0 {
-		return "", 0, false
-	}
-	for i := range path {
-		if path[i].Cached {
+	from, steps := nodeID, 0
+	for ; steps <= graphRecallMaxHops; steps++ {
+		node := run.Nodes[from]
+		if node == nil || node.Traces[seed] == nil {
 			return "", 0, false
 		}
+		trace := node.Traces[seed]
+		if trace.Shortcut != nil {
+			return "", 0, false
+		}
+		if trace.Link == nil {
+			break
+		}
+		from = trace.Parent
 	}
-	from := nodeID
-	for range path {
-		from = run.Nodes[from].Traces[seed].Parent
+	if steps == 0 || steps > graphRecallMaxHops {
+		return "", 0, false
 	}
 	start := run.Nodes[from].Traces[seed].Activation
 	if start <= 0 {

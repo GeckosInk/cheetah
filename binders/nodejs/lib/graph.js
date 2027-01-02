@@ -239,6 +239,15 @@ function buildSimilar({ id, by = null, limit = null }) {
     return buildKeyValueCommand('GRAPH_SIMILAR', { id, by, limit });
 }
 
+/** `types` filters what is proposed, never which nodes count as similar. */
+function buildSuggest({
+    id, types = null, direction = null, limit = null, peers = null, precision = null, budget = null,
+}) {
+    return buildKeyValueCommand('GRAPH_SUGGEST', {
+        id, types: commaList(types) || null, direction, limit, peers, precision, budget,
+    });
+}
+
 function buildTermIndex({ action = 'stats', limit = null, cursor = null } = {}) {
     return buildKeyValueCommand('GRAPH_TERM_INDEX', { action, limit, cursor });
 }
@@ -711,6 +720,21 @@ async function similar(conn, { id, by = null, limit = null }) {
 }
 
 /**
+ * Facts `id` probably has and the graph does not state: the links its similar
+ * nodes have and it lacks, each with a `score`, how many of them `support` it
+ * and, in `existing`, how many links of that relation the node has already. Nothing is
+ * written: turning a proposal into an edge is the caller's decision.
+ */
+async function suggest(conn, options) {
+    const response = await commandOrThrow(conn, buildSuggest(options), `GRAPH_SUGGEST ${options.id}`);
+    return {
+        suggestions: (decodePayload(response.fields) || []).map((item) => ({ existing: 0, labels: [], ...item })),
+        peers: numericField(response.fields, 'peers', 0),
+        truncated: numericField(response.fields, 'truncated', 0) > 0,
+    };
+}
+
+/**
  * Inspect, rebuild or drop the derived lexical term index. It is derived, never
  * authoritative: recall degrades to exact-id seeds when it is missing, so a
  * rebuild is a repair, not a migration.
@@ -894,6 +918,7 @@ module.exports = {
     buildQuery,
     buildRecall,
     buildSimilar,
+    buildSuggest,
     buildTermIndex,
     buildTraversal,
     degree,
@@ -922,6 +947,7 @@ module.exports = {
     setEdgeBatch,
     setNode,
     similar,
+    suggest,
     termIndex,
     wordStats,
 };

@@ -7,6 +7,7 @@
 package main
 
 import (
+	"hash/maphash"
 	"math"
 	"sort"
 	"strconv"
@@ -107,11 +108,9 @@ func (db *Database) graphSpellingsUnder(prefix []byte, word string) ([]string, e
 		return nil, err
 	}
 	for _, result := range results {
-		payload, err := db.readValuePayload(result.Key)
-		if err != nil || len(payload) == 0 || string(payload) == word {
-			continue
+		if spelling, ok := graphLastSegment(result.Value); ok && spelling != word {
+			spellings = append(spellings, spelling)
 		}
-		spellings = append(spellings, string(payload))
 	}
 	return spellings, nil
 }
@@ -151,6 +150,7 @@ func (db *Database) graphTermReadCounterLocked(key []byte) (uint64, error) {
 }
 
 func (db *Database) graphTermWriteCounterLocked(key []byte, value uint64) error {
+	defer db.graphTermCounts.Add(1)
 	if value == 0 {
 		_, err := db.graphDeletePairAndPayload(key)
 		return err
@@ -366,6 +366,41 @@ func graphTermMaxEditDistance(length int) int {
 	return 2
 }
 
+// graphTermRepairMemo ricorda le correzioni di una parola che l'indice non
+// conosce. In una frase sono quasi tutte parole comuni ("was", "located"), le
+// stesse a ogni domanda, e ognuna costava la scansione di tutti i suoi trigrammi.
+type graphTermRepairMemo struct {
+	token   string
+	binding uint64 // righe del trie sotto il primo byte dell'indice
+	counts  uint64 // riscritture dei contatori, che non cambiano righe
+	matches []graphTermFuzzyMatch
+}
+
+const (
+	graphTermRepairSlots    = 4096
+	graphTermRepairMaxToken = 64
+)
+
+// graphTermRepairs è graphTermApproximateTokens con memoria. Vale finché l'indice
+// non cambia, né nelle righe né nelle frequenze; il risultato è in sola lettura.
+func (db *Database) graphTermRepairs(token string) ([]graphTermFuzzyMatch, error) {
+	if len(token) > graphTermRepairMaxToken {
+		return db.graphTermApproximateTokens(token, graphTermFuzzyTokenLimit)
+	}
+	binding, counts := db.pairGeneration[graphTermIndexPrefix[0]].Load(), db.graphTermCounts.Load()
+	slot := uint32(maphash.String(graphLookupSeed, token) % graphTermRepairSlots)
+	if memo := db.graphRepairs.load(slot); memo != nil && memo.token == token && memo.binding == binding && memo.counts == counts {
+		return memo.matches, nil
+	}
+	matches, err := db.graphTermApproximateTokens(token, graphTermFuzzyTokenLimit)
+	if err == nil && db.graphLookupCanGrow() {
+		// Le versioni sono quelle lette prima: se nel frattempo è cambiato
+		// qualcosa il ricordo nasce già vecchio.
+		db.graphRepairs.slot(slot).Store(&graphTermRepairMemo{token, binding, counts, matches})
+	}
+	return matches, err
+}
+
 func (db *Database) graphTermApproximateTokens(token string, limit int) ([]graphTermFuzzyMatch, error) {
 	ready, _, err := db.graphTermMetadataReady()
 	if err != nil || !ready {
@@ -386,12 +421,8 @@ func (db *Database) graphTermApproximateTokens(token string, limit int) ([]graph
 		}
 		seen := make(map[string]struct{}, len(results))
 		for _, result := range results {
-			payload, readErr := db.readValuePayload(result.Key)
-			if readErr != nil || len(payload) == 0 {
-				continue
-			}
-			candidate := string(payload)
-			if candidate == token {
+			candidate, ok := graphLastSegment(result.Value)
+			if !ok || candidate == token {
 				continue
 			}
 			if _, ok := seen[candidate]; ok {

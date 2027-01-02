@@ -179,6 +179,17 @@ func newPayloadCacheFromConfig(cfg DatabaseConfig) *payloadCache {
 }
 
 func (c *payloadCache) Get(key payloadCacheKey) ([]byte, bool) {
+	payload, ok := c.Shared(key)
+	if !ok {
+		return nil, false
+	}
+	return cloneBytes(payload), true
+}
+
+// Shared è Get senza la copia, per chi legge soltanto. Un payload in cache non
+// cambia mai sul posto: Add ne mette uno nuovo, quindi questo resta valido anche
+// dopo una riscrittura o uno sfratto.
+func (c *payloadCache) Shared(key payloadCacheKey) ([]byte, bool) {
 	if c == nil {
 		return nil, false
 	}
@@ -196,7 +207,7 @@ func (c *payloadCache) Get(key payloadCacheKey) ([]byte, bool) {
 		shard.hits++
 		shard.order.MoveToFront(elem)
 		entry := elem.Value.(*payloadCacheEntry)
-		return cloneBytes(entry.payload), true
+		return entry.payload, true
 	}
 	shard.misses++
 	return nil, false

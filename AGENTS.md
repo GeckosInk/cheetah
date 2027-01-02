@@ -276,11 +276,21 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
 - **Main-key rows are cached write-through, never write-back.** `MainKeysTable` keeps its file
   uncached on purpose: `INSERT` writes the main-key row to the OS *before* the trie entry that names
   it, and a sector cache with deferred flush would let a pair reach disk while its row did not, so a
-  restart could re-issue that key to a different value. The row cache (`mainKeyRowCache`,
-  [`tables.go`](src/tables.go)) only saves the *read*: direct-mapped, one slot per row owned by the
-  row's lock stripe, filled under that stripe's lock and refreshed after every successful `pwrite`
-  (dropped after a failed one). Without it every payload read cost a `pread` — 40% of the CPU of a
-  `GRAPH_RECALL`. Any new main-key write path must go through `writeEntryToFile`.
+  restart could re-issue that key to a different value. `mainKeyPageCache`
+  ([`key_pages.go`](src/key_pages.go)) only saves the *read*: direct-mapped pages of 512 rows, filled
+  by one `pread` and patched after every successful `pwrite` (dropped after a failed one). A page is
+  admitted the second time it is asked for, so scattered reads do not pay for whole pages. Any new
+  main-key write path must go through `writeEntryToFile`.
+- **A jump reaches disk before the node that names it.** Jump records wait in `db.jumpBuffer` (256 KiB,
+  8,192 index entries or 25 ms) and reads look there first. Every file that holds trie nodes is opened
+  with `BeforeWrite: db.flushJumps`, which the managed file runs before each disk write; an error leaves
+  the sector dirty. A new container of trie nodes must pass the same hook, or a crash leaves names that
+  lead nowhere (`TestJumpsReachDiskBeforeTheNodesThatNameThem`).
+- **A payload from `sharedValuePayload` is read-only.** It is the cache's own slice; `readValuePayload`
+  returns a copy. Use the shared form only to decode, never to keep or edit.
+- **Typo repairs are remembered until the term index changes.** `graphTermRepairs` keys its memo on
+  `pairGeneration` of `\x05` *and* `graphTermCounts`, since a counter can be rewritten without moving a
+  row. A new path that writes term counters must go through `graphTermWriteCounterLocked`.
 - **A file this process creates keeps its descriptor.** `ManagedFile.ensureFileExists` is one
   `open(O_CREATE|O_EXCL)`: `EEXIST` leaves an existing file lazily closed as before, while a created
   file keeps its handle and answers `Created()`, which lets `PairTable.loadHeader` skip reading a
@@ -291,8 +301,8 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   *slower* than one: `loadJump` under `jumpMu`, the payload LRU under one mutex, and
   `pairTableCache.Touch` on every node visit. Now the payload cache is sharded (16
   shards), trie nodes are lock-free views, and jump nodes sit in a direct-mapped array of atomic
-  pointers — fills and refreshes still happen under `jumpMu`, after the file write, which is what keeps
-  it coherent with `jumps.bin`; `db.jumpNodes` is an `atomic.Pointer` because it is read without
+  pointers — fills and refreshes still happen under `jumpMu`, after the record is queued, which is what
+  keeps it coherent with the store; `db.jumpNodes` is an `atomic.Pointer` because it is read without
   `jumpMu`. LRU "move to front" for open pair tables is rate-limited to once per 50 ms per entry.
   A new cache on a read path should follow the same shape: shard it, and keep the exact-LRU
   bookkeeping off the hit path.
@@ -450,6 +460,11 @@ line is re-encoded into a frame. That is why it needs no edit when a command is 
   `graphRecallFanFactor` multiplies what a pass-through node forwards by `sqrt(8/degree)` above
   `graphRecallFreeFan` (8) links. Origins and synonym edges are exempt, so a one-hop recall stays
   exactly seed × decay × edge, which clients using the graph as an inverted index rely on.
+- **Several routes confirm a node; an echo does not.** With more than one hop, the score of a node adds
+  `graphRecallReinforcement` (0.25) of the noisy-OR of the routes the same seed reached it by, besides
+  the best. A route that passes through the node itself is refused (`passes`), and a cached shortcut
+  ignores the strongest real route, which is the one it remembers. `sources[].activation`, what travels
+  on and what the cache stores stay those of the best path alone.
 - **Recall must give the same answer to the same question.** The frontier is expanded strongest first
   with ties broken by id, a node's links are read and charged to `budget` once however many seeds
   reach it, and `GRAPH_SIMILAR` visits peers in sorted order. Never let map iteration decide who gets
@@ -841,9 +856,8 @@ micro-command ([`micro_del.go`](src/micro_del.go)); the rest it calls directly.
 The four on-disk table abstractions. Each maps a logical structure onto files (via
 [`file_manager.go`](src/file_manager.go) for values/pairs).
 
-- **Key types:** `MainKeysTable` (per-key metadata, striped locks, write-through `mainKeyRowCache`
-  — 64 rows per stripe for the main file, 8 for a sharded lane; `mainKeyHash` is the allocation-free
-  FNV-1a both the stripes and the slots use), `ValuesTable` (fixed-width blobs,
+- **Key types:** `MainKeysTable` (per-key metadata, striped locks, write-through `mainKeyPageCache`
+  — see [`key_pages.go`](src/key_pages.go); `mainKeyHash` is the allocation-free FNV-1a of the stripes), `ValuesTable` (fixed-width blobs,
   async write loop), `RecycleTable` (LIFO tombstone stack per value size), `PairTable` (a single trie
   node in the adaptive LIST/DENSE container), `pairNodeEnv` (what all nodes of a database share: pack,
   view cache, file options), plus the `pairTableTracker` interface the fd-cache implements.
@@ -866,6 +880,12 @@ The four on-disk table abstractions. Each maps a logical structure onto files (v
   and the node reloads from disk — keep that, the file may be half way. A removed node answers readers
   that still hold it as empty and refuses writes. Do not bulk-read a dense span with one `ReadAt` (see
   the sparse-file contract above).
+
+#### [`src/key_pages.go`](src/key_pages.go)
+
+Main-key rows in memory: `mainKeyPageCache` (`get`, `load`, `store`, `drop`), 2,048 pages for the main
+file and 16 per sharded lane. Each slot has its own mutex and remembers the last page that asked for it
+(`contender`); above 85% memory pressure no page is admitted.
 
 #### [`src/pair_pack.go`](src/pair_pack.go)
 
@@ -950,8 +970,9 @@ configured totals.
   crossing the threshold installs an empty layout (a cache losing its contents changes no answer).
 - **Tests:** [`cache_test.go`](src/cache_test.go) covers copy isolation, bounded eviction,
   disable/re-enable, concurrent access while the limits change (`-race`), the sharded layout's exact
-  shares and counters across a relayout, and the main-key row cache of [`tables.go`](src/tables.go).
-- **Common mistakes:** entries are copied in and out; do not retain or mutate the returned slice. Size
+  shares and counters across a relayout, and the main-key pages of [`key_pages.go`](src/key_pages.go).
+- **Common mistakes:** entries are copied in and out, except by `Shared`, whose slice belongs to the
+  cache: do not retain or mutate it. Size
   budget is entries **and** bytes — both caps apply. The object stays non-nil while disabled so
   `DB_CONFIG` can re-enable it without racing a pointer replacement; use `Enabled`, not `nil`, for state.
 
@@ -1016,12 +1037,13 @@ one-shot initialiser, `closeJumpStore` releases them from `Database.shutdown`), 
 `jumps.bin` is tracked in memory rather than re-derived with a `Seek`, and resolved nodes are held in
 a direct-mapped `jumpCache` (`defaultJumpCacheEntries` = 2^18 slots, atomic pointers, allocated in
 pages as ids appear). Every fill and
-mutation runs under `jumpMu` after the file write, which is what makes the cache coherent —
+mutation runs under `jumpMu` after the record is queued, which is what makes the cache coherent —
 `writeJumpLocked` refreshes it and `deleteJump` drops the entry — so a hit takes no lock at all, and
 only a miss serializes on `jumpMu`. `sharedJump` returns the cached node itself, read-only; `loadJump`
 returns a clone for code that will change it.
 
-- **Key symbols:** `JumpNode`, `jumpCache`, `createJump`, `sharedJump`, `loadJump`/`loadJumpFromIndexLocked`,
+- **Key symbols:** `jumpWriteBuffer`, `queueJumpLocked`, `flushJumps` (records first, then index slots in
+  runs of consecutive ids), `JumpNode`, `jumpCache`, `createJump`, `sharedJump`, `loadJump`/`loadJumpFromIndexLocked`,
   `writeJump`, `deleteJump`, `ensureJumpStoreLocked`, `closeJumpStore`,
   `loadJumpFromLegacyFileLocked` (migration), `jumpLegacyFilesPresent`, `idToIndex`/`decodeJumpAt`.
 - **`pair_jumps/next_id.dat` holds the reservation high-water, not "the next free id".**
@@ -1047,6 +1069,8 @@ memory-pressure eviction, an fd cap, and a checkpoint controller.
   `storeInSector`, `readThrough`, `flushRange`, `queueFlush`, idle handle close/reopen), `acquireHandle`/`syncHandle` (the only ways
   to touch `ManagedFile.file`), `cachePolicyConfig` + `loadCachePolicyFromEnv` (the `CHEETAH_CACHE_*`
   knobs).
+- **Write barrier:** `ManagedFileOptions.BeforeWrite` runs before every disk write of the file, flushes
+  included; an error stops the write and keeps the data dirty.
 - **Creation and the lease:** `ensureFileExists` creates with one exclusive open and keeps the
   descriptor (`Created()`); `acquireHandle` returns a `handleLease` *value* whose `release` drops the
   pin — the closure it used to return was a heap allocation on every IO. `openFileWithReclaimFlags`
@@ -1457,6 +1481,18 @@ effective confidence and returns at most `seed_limit` peers; seed expansion appl
 that affinity and the synonym decay. Zero-affinity aliases never seed a recall.
 Regression tests: `TestGraphLexicalPropertiesCorrelateOpaqueIDsAndTrackUpdates` and
 `TestGraphSynonymSeedExpansionHonorsConfidenceAndWeight` in `graph_recall_test.go`.
+
+#### [`src/graph_suggest.go`](src/graph_suggest.go)
+
+`GRAPH_SUGGEST`: facts a node probably has. The 32 most similar nodes (`peers=`, as in `GRAPH_SIMILAR
+by=context`) vote with their own links; what they have and the node lacks is proposed, scored by the
+noisy-OR of similarity × weight × confidence, with `support`, a sample of `peers` and `existing`, how
+many links of that relation the node has already. Nothing is written.
+
+- **Key symbols:** `handleGraphSuggest`, `graphSuggestFacts`, `graphSuggestion`. The links come from
+  `graphSimilarMatch.links`, already read for the comparison, so a proposal costs no extra reads.
+- **Common mistakes:** `type=` and `direction=` filter the proposals, never the comparison. Weighting
+  votes by how common a relation is, or discounting relations the node already has, measured no better.
 
 #### [`src/graph_decay.go`](src/graph_decay.go)
 
@@ -1901,6 +1937,11 @@ Words and folding across scripts; recall and learned words by composed, decompos
 spelling, with their rows maintained through rebuild and delete; Unicode spaces kept in payloads and ids;
 Unicode names, and the unsafe ones refused; prediction tables kept apart.
 
+#### [`src/graph_suggest_test.go`](src/graph_suggest_test.go), [`src/jump_buffer_test.go`](src/jump_buffer_test.go)
+
+Proposals from similar nodes on both strides, their filters, bounds and errors. Jumps readable while they
+wait in memory, and never missing from a copy whose nodes name them, in both node containers.
+
 #### [`src/graph_recall_test.go`](src/graph_recall_test.go)
 
 Associative recall: multi-seed convergence and the `min_sources=2` view, novelty ordering (a distant
@@ -1998,7 +2039,8 @@ Speed *and* relevance of the graph, gated by `CHEETAHDB_GRAPH_BENCH=1`: loads th
 triples, then scores context completion, free-text seeds, learned shortcuts and `GRAPH_SIMILAR` against
 held-out entries (recall@k, nDCG, MRR), plus a synthetic power-law graph with hubs for load rate and
 latency. `TestGraphSimilarHeldOutFacts` hides one seeded fact per eligible training subject
-before loading and counts subjects whose top ten peers have that exact predicate and object.
+before loading and counts subjects whose top ten peers have that exact predicate and object, and
+those whose top ten `GRAPH_SUGGEST` proposals are that fact.
 Run both before and after changes to graph ranking.
 
 #### [`src/pair_scan_test.go`](src/pair_scan_test.go)
@@ -2244,7 +2286,7 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `BATCH` must explicitly send `continue_on_error=1` when using the binders' continue-by-default API;
   omission means stop-on-error to the server.
 - **Tests:** `python3 -m unittest discover -s tests -t .` from
-  [`binders/python/`](binders/python/) — 213 tests (194 passing + 19 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
+  [`binders/python/`](binders/python/) — 214 tests (195 passing + 19 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
   ([`tests/test_binary.py`](binders/python/tests/test_binary.py)), KV/graph/record/job
   and database-operation call shapes, and `CheetahDatabase` against an in-memory stand-in
   ([`tests/fakes.py`](binders/python/tests/fakes.py), which reproduces enough record-table semantics
@@ -2441,9 +2483,10 @@ operations have the same consistency limits as `get_json`. Covered by Python KV 
   `GRAPH_SIMILAR id=<node>` answers "what else is like this" from shared neighbours (distributional)
   and shared id words (lexical); a shared neighbour weighs `1/ln(e+degree)`, half that when the
   relation differs. Direction applies to both compared nodes, and additional shared directed
-  relation types strengthen the context score. `GRAPH_TERM_INDEX action=stats|rebuild|drop` maintains the index.
-- **Owners:** [`graph_recall.go`](src/graph_recall.go), [`graph_decay.go`](src/graph_decay.go),
-  [`graph_term_index.go`](src/graph_term_index.go); node-write hooks in
+  relation types strengthen the context score. `GRAPH_SUGGEST id=<node>` turns those similar nodes into
+  proposed facts. `GRAPH_TERM_INDEX action=stats|rebuild|drop` maintains the index.
+- **Owners:** [`graph_recall.go`](src/graph_recall.go), [`graph_suggest.go`](src/graph_suggest.go),
+  [`graph_decay.go`](src/graph_decay.go), [`graph_term_index.go`](src/graph_term_index.go); node-write hooks in
   [`graph.go`](src/graph.go) (`handleGraphNodeSet`, `graphEnsureNode`) and in
   [`micro_del.go`](src/micro_del.go) (`microDelGraphNode`, which took over `handleGraphNodeDel`).
   **Tests:** [`graph_recall_test.go`](src/graph_recall_test.go).
@@ -2653,6 +2696,10 @@ value; encoding those code units as UTF-8 a second time turns `é` into `Ã©` a
   | `RECORD_GET` / `RECORD_SET` | 3.2 / 4.0 µs | 2.6 / 2.6 µs |
 
   `READ`, `INSERT`, `EDIT` and `PREDICT_QUERY` are unchanged within run-to-run noise.
+- **Third round** (main-key pages, buffered jump records, remembered typo repairs, lighter recall),
+  medians of three alternating runs: `PAIR_SET` existing / fresh 6.7 / 10.3 → 0.66 / 4.5 µs, free-text
+  recall p50 1.90 → 1.17 ms, synthetic load 8,436 → 9,983 edges/s. Direct synchronous value writes were
+  tried and dropped: WebNLG loading got slower.
 - **Gaps:** a free-text recall spends most of its time resolving seeds; `INSERT`/`EDIT` are bound by a
   synchronous main-key `pwrite` by design. See [`NEXT_STEPS.md`](NEXT_STEPS.md).
 
@@ -2776,6 +2823,7 @@ plus the two front-end handlers. There is no generated API manifest.
 | `GRAPH_AMBIGUITY_SET/GET/RESOLVE` | [`graph_uncertainty.go`](src/graph_uncertainty.go) |
 | `GRAPH_RECALL` (including bounded complete references, adaptive decay, and the shared sync/job execution path), `GRAPH_SIMILAR`, `GRAPH_TERM_INDEX` | [`graph_recall.go`](src/graph_recall.go), [`graph_lookup.go`](src/graph_lookup.go), [`graph_decay.go`](src/graph_decay.go), [`graph_term_index.go`](src/graph_term_index.go), [`micro_job.go`](src/micro_job.go) |
 | `GRAPH_CACHE stats/config/get/links/common/put/prune`, `DEL graph_cache` | [`micro_graph_cache.go`](src/micro_graph_cache.go), [`graph_cache.go`](src/graph_cache.go), [`graph_cache_budget.go`](src/graph_cache_budget.go), [`engine.go`](src/engine.go) |
+| `GRAPH_SUGGEST` | [`graph_suggest.go`](src/graph_suggest.go) |
 | `GRAPH_WORDS learn/get/stats/compare`, `DEL graph_words` | [`micro_graph_words.go`](src/micro_graph_words.go), [`graph_words.go`](src/graph_words.go) |
 | `PREDICT_*` | [`prediction_table.go`](src/prediction_table.go), [`prediction_manager.go`](src/prediction_manager.go), [`jobs.go`](src/jobs.go) |
 | `CLUSTER_UPDATE/STATUS/MOVE/GOSSIP`, `FORK_ASSIGN` | [`cluster_scheduler.go`](src/cluster_scheduler.go), [`cluster_gossip.go`](src/cluster_gossip.go) |
@@ -2991,7 +3039,11 @@ seen in old docs are **client-side**; the server does not read them.
 | Set/get/delete/scan round trip over overlapping keys, both strides | [`TestPairSetGetDeleteRoundTrip`](src/pair_scan_test.go) |
 | Concurrent shared-prefix `PAIR_SET` retains every acknowledged mapping | [`TestConcurrentPairSetSharedAncestors`](src/pair_scan_test.go) |
 | Payload cache: exact shard shares, sharded invalidation, cumulative counters across a relayout | [`TestPayloadCacheShardedLayoutKeepsTotalsAndCounters`](src/cache_test.go) |
-| Main-key row cache is write-through and survives slot collisions | [`TestMainKeyRowCacheIsWriteThrough`](src/cache_test.go) |
+| Main-key pages are write-through, survive slot collisions and stay current while they fill | [`TestMainKeyRowCacheIsWriteThrough`, `TestMainKeyPagesStayCurrentWhileFilling`](src/cache_test.go) (`-race`) |
+| Jumps are readable while they wait, and reach disk before the nodes that name them | [`TestJumpsAreReadableWhileTheyWait`, `TestJumpsReachDiskBeforeTheNodesThatNameThem`](src/jump_buffer_test.go) |
+| Distinct routes reinforce a node, echoes do not, one hop stays exact | [`TestGraphRecallReinforcesDistinctRoutes`](src/graph_recall_test.go) |
+| Remembered typo repairs follow the index | [`TestGraphTermRepairsFollowTheIndex`](src/graph_recall_test.go) |
+| `GRAPH_SUGGEST`: proposals, filters, determinism, nothing written, bounds and errors | [`TestGraphSuggestProposesWhatSimilarNodesHave`, `TestGraphSuggestBoundsAndErrors`](src/graph_suggest_test.go) |
 | Lock-free jump-cache reads never lose a confirmed key while writes split the jumps they cross (both strides, `-race`) | [`TestConcurrentPairReadsDuringJumpSplits`](src/pair_scan_test.go) |
 | Prefixes ending mid-branch at stride 2 (scan + summary) | [`TestPairScanMidChunkPrefix`](src/pair_scan_test.go), [`TestPairScanPrefixParityAcrossStrides`](src/pair_scan_test.go) |
 | `PAIR_SUMMARY` completes with a saturated task queue | [`TestPairSummaryDrainsSaturatedQueue`](src/pair_scan_test.go) |
@@ -3159,7 +3211,7 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
   aliased/global-distinct answer selection and exact COUNT/MIN/MAX provide generic conversion
   primitives. RDF import/datatype evaluation and the SPARQL converter remain unimplemented.
 - Associative recall: multi-seed `GRAPH_RECALL` with noisy-OR convergence, bounded complete node/
-  episodic reference hydration, `GRAPH_SIMILAR`, and the `\x05gt:` lexical term index behind
+  episodic reference hydration, `GRAPH_SIMILAR`, `GRAPH_SUGGEST`, and the `\x05gt:` lexical term index behind
   `GRAPH_TERM_INDEX`, including IDF frequencies and bounded typo repair. Recall decay adapts from
   quantized per-query-shape cache evidence and optional relation-specific prediction rows.
 - Unicode text: words in any script, found with or without accents, and Unicode names
@@ -3189,7 +3241,7 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
 - **Node.js binder** ([`binders/nodejs/`](binders/nodejs/)) — dependency-free client: codec, pooled
   TCP client, KV/graph/record/job/prediction/admin helpers, key primitives, token vocabulary,
   subclassable `CheetahDatabase`, the binary transport and the `ALIAS` discovery layer, and a
-  test-server launcher. Verified by its own suite (157 passing unit tests, one gated integration test) plus a live round-trip against a spawned server (`CHEETAH_INTEGRATION=1`, 23 subtests: KV,
+  test-server launcher. Verified by its own suite (158 passing unit tests, one gated integration test) plus a live round-trip against a spawned server (`CHEETAH_INTEGRATION=1`, 23 subtests: KV,
   UTF-8 payloads, batch writes, cursor paging, the `continuations` reducer, vocabulary allocation,
   `GRAPH_RECALL` convergence, a record table through define/partial-write/add/drop/compact/drop,
   `DB_CREATE` with its own settings, a detached `JOB` reduce, server gauges, subclass lifecycle,
@@ -3197,8 +3249,8 @@ coverage ([`graph_test.go`](src/graph_test.go)) and a gated real-execution path 
   distinct continuation and exact count).
 - **Python binder** ([`binders/python/`](binders/python/)) — standard-library-only client covering
   the same surface, with the differences that follow from a synchronous host (no pipelining; one
-  socket per thread; binary payloads base64 rather than latin1). Verified by its own suite (193 passing
-  tests against an in-memory stand-in, 18 gated integration skips) plus a live round-trip against a spawned server
+  socket per thread; binary payloads base64 rather than latin1). Verified by its own suite (195 passing
+  tests against an in-memory stand-in, 19 gated integration skips) plus a live round-trip against a spawned server
   (`CHEETAH_INTEGRATION=1`, 18 tests: UTF-8 and binary payloads, `PAIR_PUT_BATCH`, hidden pairs,
   cursor paging, the `continuations` reducer, graph write/degree/recall, record-table lifecycle and
   schema evolution, `DB_CREATE` settings, a detached `JOB` reduce,

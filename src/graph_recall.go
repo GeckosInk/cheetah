@@ -10,6 +10,7 @@
 //   - GRAPH_SIMILAR — vicinato distribuzionale: due nodi si somigliano se
 //     ricorrono negli stessi contesti (stessi vicini) o se i loro id condividono
 //     le stesse parole.
+//   - GRAPH_SUGGEST — dai simili ai fatti che mancano: vedi graph_suggest.go.
 //   - GRAPH_TERM_INDEX — manutenzione dell'indice lessicale `\x05gt:`, che
 //     traduce un termine libero nei nodi candidati.
 //
@@ -20,11 +21,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +60,12 @@ const (
 	// Pavimento assoluto: esiste solo perché seguire un arco a attivazione zero
 	// non è mai lavoro utile, non per limitare la spesa.
 	graphRecallEpsilonActivation = 1e-9
+	// Quanto contano, oltre al cammino migliore, le altre strade per cui lo
+	// stesso seme raggiunge un nodo, e quante se ne ricordano. Misurato sui dati
+	// di validazione di graph_quality_bench_test.go: 0.5 e 1 peggiorano le
+	// domande con un seme solo.
+	graphRecallReinforcement = 0.25
+	graphRecallMaxArrivals   = 16
 	// Fino a questo numero di legami un nodo di passaggio non smorza niente.
 	graphRecallFreeFan = 8
 	// Quanto pesa, nel punteggio lessicale, una parola della domanda che il
@@ -111,6 +121,16 @@ var graphRecallSynonymTypeNames = []string{
 // senza duplicati: `concept:city:berlin` → [concept city berlin].
 func graphRecallTokens(raw string) []string {
 	fields := textWords(raw)
+	if len(fields) <= 16 {
+		// Un id ha poche parole: confrontarle costa meno di una mappa.
+		out := fields[:0]
+		for _, field := range fields {
+			if !slices.Contains(out, field) {
+				out = append(out, field)
+			}
+		}
+		return out
+	}
 	out := make([]string, 0, len(fields))
 	seen := make(map[string]struct{}, len(fields))
 	for _, field := range fields {
@@ -385,11 +405,9 @@ func (db *Database) graphTermCandidates(token string, limit int) ([]string, erro
 			break
 		}
 		for _, res := range results {
-			payload, err := db.readValuePayload(res.Key)
-			if err != nil || len(payload) == 0 {
-				continue
+			if id, ok := graphLastSegment(res.Value); ok {
+				out = append(out, id)
 			}
-			out = append(out, string(payload))
 		}
 		if len(nextCursor) == 0 || len(results) < page {
 			break
@@ -397,6 +415,15 @@ func (db *Database) graphTermCandidates(token string, limit int) ([]string, erro
 		cursor = nextCursor
 	}
 	return out, nil
+}
+
+// graphLastSegment legge l'ultimo pezzo di una chiave d'indice. Nelle righe
+// lessicali è proprio ciò che il payload ripete: prenderlo da qui risparmia una
+// lettura per riga.
+func graphLastSegment(pairKey []byte) (string, bool) {
+	segment := pairKey[bytes.LastIndexByte(pairKey, '/')+1:]
+	decoded, err := base64.RawURLEncoding.AppendDecode(nil, segment)
+	return string(decoded), err == nil && len(decoded) > 0
 }
 
 func (db *Database) graphRebuildTermIndex(limit int, cursor []byte) (int, int, []byte, error) {
@@ -859,8 +886,10 @@ func graphRecallAffinity(edge *GraphEdgeRecord) float64 {
 }
 
 func (db *Database) graphRecallLinks(nodeID string, opts *graphRecallOptions) ([]graphRecallLink, error) {
+	// Nessun arco compare due volte: graphAdjacentEdge garantisce che una riga in
+	// uscita parta da nodeID e una in entrata ci arrivi, quindi ne avrebbe due solo
+	// un arco da un nodo a se stesso, che qui si scarta.
 	links := make([]graphRecallLink, 0, min(opts.BranchLimit, graphAdjacencyInitialCap))
-	seen := make(map[string]struct{}, min(opts.BranchLimit, graphAdjacencyInitialCap))
 	collect := func(direction string, edgeType string) error {
 		var prefix []byte
 		if direction == "out" {
@@ -874,10 +903,6 @@ func (db *Database) graphRecallLinks(nodeID string, opts *graphRecallOptions) ([
 					return false
 				}
 			}
-			if _, ok := seen[edge.ID]; ok {
-				return true
-			}
-			seen[edge.ID] = struct{}{}
 			peer := edge.To
 			if direction == "in" {
 				peer = edge.From
@@ -930,6 +955,7 @@ type graphRecallSeedResolution struct {
 }
 
 type graphRecallLexicalEvidence struct {
+	Query        int // posizione della parola chiesta
 	Weight       float64
 	IndexedToken string
 	Fuzzy        bool
@@ -1011,22 +1037,26 @@ func (db *Database) graphResolveRecallTerm(
 			return nil, err
 		}
 		queryWeights := make(map[string]float64, len(termTokens))
-		candidates := make(map[string]map[string]graphRecallLexicalEvidence)
-		addEvidence := func(id string, queryToken string, found graphRecallLexicalEvidence) {
+		// Le prove di un nodo stanno in ordine di parola chiesta: le parole si
+		// percorrono una volta sola, quindi quella corrente è sempre l'ultima.
+		candidates := make(map[string][]graphRecallLexicalEvidence)
+		asking := 0
+		addEvidence := func(id string, found graphRecallLexicalEvidence) {
 			if found.Weight <= 0 || found.Strength <= 0 {
 				return
 			}
-			byQuery := candidates[id]
-			if byQuery == nil {
-				byQuery = make(map[string]graphRecallLexicalEvidence)
-				candidates[id] = byQuery
-			}
-			if previous, ok := byQuery[queryToken]; ok && previous.Weight*previous.Strength >= found.Weight*found.Strength {
+			found.Query = asking
+			known := candidates[id]
+			if last := len(known) - 1; last >= 0 && known[last].Query == asking {
+				if known[last].Weight*known[last].Strength < found.Weight*found.Strength {
+					known[last] = found
+				}
 				return
 			}
-			byQuery[queryToken] = found
+			candidates[id] = append(known, found)
 		}
-		for _, token := range termTokens {
+		for position, token := range termTokens {
+			asking = position
 			// Le altre grafie della parola si cercano sempre, non solo quando
 			// quella chiesta manca: un grafo scritto da più mani le ha entrambe.
 			var spellings []string
@@ -1065,7 +1095,7 @@ func (db *Database) graphResolveRecallTerm(
 					return nil, err
 				}
 				for _, id := range ids {
-					addEvidence(id, token, graphRecallLexicalEvidence{Weight: queryWeight, IndexedToken: token, Strength: 1})
+					addEvidence(id, graphRecallLexicalEvidence{Weight: queryWeight, IndexedToken: token, Strength: 1})
 				}
 				found = len(ids) != 0
 				for _, spelling := range spellings {
@@ -1074,7 +1104,7 @@ func (db *Database) graphResolveRecallTerm(
 						return nil, err
 					}
 					for _, id := range ids {
-						addEvidence(id, token, graphRecallLexicalEvidence{
+						addEvidence(id, graphRecallLexicalEvidence{
 							Weight:       queryWeight * textSpellingWeight,
 							IndexedToken: spelling,
 							Strength:     1,
@@ -1089,7 +1119,7 @@ func (db *Database) graphResolveRecallTerm(
 					return nil, err
 				}
 				for _, id := range ids {
-					addEvidence(id, token, graphRecallLexicalEvidence{
+					addEvidence(id, graphRecallLexicalEvidence{
 						Weight:       queryWeight,
 						IndexedToken: associate.Word,
 						Strength:     associate.Strength,
@@ -1102,7 +1132,7 @@ func (db *Database) graphResolveRecallTerm(
 			if found || !weighted || !opts.Expand.Lexical {
 				continue
 			}
-			approximate, err := db.graphTermApproximateTokens(token, graphTermFuzzyTokenLimit)
+			approximate, err := db.graphTermRepairs(token)
 			if err != nil {
 				return nil, err
 			}
@@ -1124,7 +1154,7 @@ func (db *Database) graphResolveRecallTerm(
 					indexedWeight = queryWeight
 				}
 				for _, id := range ids {
-					addEvidence(id, token, graphRecallLexicalEvidence{
+					addEvidence(id, graphRecallLexicalEvidence{
 						Weight:       indexedWeight * match.Similarity,
 						IndexedToken: match.Token,
 						Fuzzy:        true,
@@ -1143,37 +1173,33 @@ func (db *Database) graphResolveRecallTerm(
 			averageWeight = totalQueryWeight / float64(len(queryWeights))
 		}
 		for id, evidence := range candidates {
-			matchedTokens := make(map[string]struct{}, len(evidence))
+			matchedTokens := make([]string, 0, 8)
 			evidenceWeight, evidenceStrength, askedWeight := 0.0, 0.0, 0.0
 			anyExact, anyFuzzy, learnedWord, learnedStrength := false, false, "", 0.0
-			for _, token := range termTokens {
-				item, ok := evidence[token]
-				if !ok {
-					continue
-				}
+			for _, item := range evidence {
 				evidenceWeight += item.Weight
 				evidenceStrength += item.Weight * item.Strength
-				askedWeight += queryWeights[token]
+				askedWeight += queryWeights[termTokens[item.Query]]
 				if item.Learned {
 					for _, part := range strings.Fields(item.IndexedToken) {
-						matchedTokens[textFold(part)] = struct{}{}
+						matchedTokens = append(matchedTokens, textFold(part))
 					}
 					if item.Strength > learnedStrength {
 						learnedWord, learnedStrength = item.IndexedToken, item.Strength
 					}
 					continue
 				}
-				matchedTokens[textFold(item.IndexedToken)] = struct{}{}
+				matchedTokens = append(matchedTokens, textFold(item.IndexedToken))
 				if item.Fuzzy {
 					anyFuzzy = true
 				} else {
 					anyExact = true
 				}
 			}
-			candidateTokens := graphRecallTokenSet(id)
+			candidateTokens := graphRecallTokens(id)
 			sharedIDTokens := 0
-			for token := range candidateTokens {
-				if _, ok := matchedTokens[textFold(token)]; ok {
+			for _, token := range candidateTokens {
+				if slices.Contains(matchedTokens, textFold(token)) {
 					sharedIDTokens++
 				}
 			}
@@ -1353,11 +1379,55 @@ type graphRecallTrace struct {
 	// Hops conta i passi fatti, Depth quanto ci si è allontanati dall'argomento:
 	// attraversare un sinonimo è un passo che non cambia argomento, quindi costa
 	// un hop e zero profondità.
-	Hops    int
-	Depth   int
-	Parent  string
-	Edge    graphRecallEdgeView
-	HasEdge bool
+	Hops   int
+	Depth  int
+	Parent string
+	// Link è l'arco dell'ultimo passo e Shortcut la scorciatoia della cache che
+	// ne fa le veci; un'origine non ha né l'uno né l'altra. La vista da
+	// mostrare si costruisce in path, solo per ciò che esce davvero.
+	Link     *GraphEdgeRecord
+	Shortcut *graphRecallEdgeView
+	// others sono gli arrivi dello stesso seme da altri vicini: non cambiano il
+	// cammino, ma un nodo raggiunto per più strade è confermato più volte.
+	others []graphRecallArrival
+}
+
+type graphRecallArrival struct {
+	parent     string
+	activation float64
+}
+
+// also registra un arrivo che non è il migliore, uno solo per vicino.
+func (trace *graphRecallTrace) also(parent string, activation float64) {
+	for i := range trace.others {
+		if trace.others[i].parent == parent {
+			trace.others[i].activation = max(trace.others[i].activation, activation)
+			return
+		}
+	}
+	if len(trace.others) < graphRecallMaxArrivals {
+		trace.others = append(trace.others, graphRecallArrival{parent, activation})
+	}
+}
+
+// reinforced è l'attivazione del cammino migliore più una parte di quella degli
+// altri. Per una scorciatoia il più forte degli altri non conta: è il cammino
+// che la scorciatoia ricorda, ritrovato.
+func (trace *graphRecallTrace) reinforced() float64 {
+	if len(trace.others) == 0 {
+		return trace.Activation
+	}
+	values := make([]float64, 0, len(trace.others))
+	for _, other := range trace.others {
+		if other.parent != trace.Parent || trace.Shortcut != nil {
+			values = append(values, other.activation)
+		}
+	}
+	sort.Float64s(values)
+	if trace.Shortcut != nil && len(values) > 0 {
+		values = values[:len(values)-1]
+	}
+	return trace.Activation + (1-trace.Activation)*graphRecallReinforcement*graphRecallNoisyOr(values)
 }
 
 type graphRecallNode struct {
@@ -1392,8 +1462,8 @@ func (run *graphRecallRun) touch(
 	hops int,
 	depth int,
 	parent string,
-	edge graphRecallEdgeView,
-	hasEdge bool,
+	link *GraphEdgeRecord,
+	shortcut *graphRecallEdgeView,
 ) bool {
 	node, ok := run.Nodes[nodeID]
 	if !ok {
@@ -1406,21 +1476,51 @@ func (run *graphRecallRun) touch(
 		// a parità di forza: `via` mostra la prova invece del ricordo, e solo
 		// così la cache può contarla come riscoperta (vedi observeRun). Il nodo
 		// è già stato espanso, quindi non torna in frontiera.
-		if trace.HasEdge && trace.Edge.Cached && hasEdge && !edge.Cached &&
+		if trace.Shortcut != nil && link != nil &&
 			activation >= trace.Activation*(1-graphRecallCachedTolerance) {
-			trace.Hops, trace.Depth, trace.Parent, trace.Edge = hops, depth, parent, edge
+			trace.Hops, trace.Depth, trace.Parent, trace.Link, trace.Shortcut = hops, depth, parent, link, nil
+		} else if link != nil && (parent != trace.Parent || trace.Shortcut != nil) && !run.passes(parent, seed, nodeID) {
+			trace.also(parent, activation)
 		}
 		return false
 	}
+	var others []graphRecallArrival
+	if ok {
+		if others = trace.others; trace.Link != nil && trace.Parent != parent {
+			trace.also(trace.Parent, trace.Activation)
+			others = trace.others
+		}
+	}
 	node.Traces[seed] = &graphRecallTrace{
+		others:     others,
 		Activation: activation,
 		Hops:       hops,
 		Depth:      depth,
 		Parent:     parent,
-		Edge:       edge,
-		HasEdge:    hasEdge,
+		Link:       link,
+		Shortcut:   shortcut,
 	}
 	return true
+}
+
+// passes dice se il cammino che ha portato un seme fino a from attraversa già
+// nodeID: un arrivo del genere è un giro su se stesso, non una conferma.
+func (run *graphRecallRun) passes(from string, seed string, nodeID string) bool {
+	for step := 0; step <= graphRecallMaxHops; step++ {
+		if from == nodeID {
+			return true
+		}
+		node := run.Nodes[from]
+		if node == nil || node.Traces[seed] == nil {
+			return false
+		}
+		trace := node.Traces[seed]
+		if trace.Link == nil && trace.Shortcut == nil {
+			return false
+		}
+		from = trace.Parent
+	}
+	return false
 }
 
 // path ricostruisce all'indietro la catena di archi che ha portato l'attivazione
@@ -1434,10 +1534,16 @@ func (run *graphRecallRun) path(nodeID string, seed string) []graphRecallEdgeVie
 			break
 		}
 		trace, ok := node.Traces[seed]
-		if !ok || !trace.HasEdge {
+		if !ok {
 			break
 		}
-		reversed = append(reversed, trace.Edge)
+		if trace.Shortcut != nil {
+			reversed = append(reversed, *trace.Shortcut)
+		} else if trace.Link != nil {
+			reversed = append(reversed, graphRecallEdgeViewOf(trace.Link))
+		} else {
+			break
+		}
 		current = trace.Parent
 	}
 	for left, right := 0, len(reversed)-1; left < right; left, right = left+1, right-1 {
@@ -1500,7 +1606,7 @@ func (db *Database) graphRecallInjectCache(
 					Modality:   graphModalityForConfidence(member.Score),
 					Cached:     true,
 				}
-				if !run.touch(member.ID, resolution.Term, activation, 1, depth, match.ID, edge, true) {
+				if !run.touch(member.ID, resolution.Term, activation, 1, depth, match.ID, nil, &edge) {
 					continue
 				}
 				remaining--
@@ -1568,7 +1674,7 @@ func (db *Database) graphRecallSpread(
 	for _, resolution := range resolutions {
 		for _, match := range resolution.Matches {
 			run.Origins[match.ID] = struct{}{}
-			if run.touch(match.ID, resolution.Term, match.Score, 0, 0, "", graphRecallEdgeView{}, false) {
+			if run.touch(match.ID, resolution.Term, match.Score, 0, 0, "", nil, nil) {
 				frontier = append(frontier, graphRecallFrontierItem{
 					NodeID:     match.ID,
 					Seed:       resolution.Term,
@@ -1644,7 +1750,7 @@ func (db *Database) graphRecallSpread(
 				if activation < floor {
 					continue
 				}
-				if !run.touch(link.Peer, item.Seed, activation, hop, depth, item.NodeID, graphRecallEdgeViewOf(&link.Edge), true) {
+				if !run.touch(link.Peer, item.Seed, activation, hop, depth, item.NodeID, &link.Edge, nil) {
 					continue
 				}
 				if hop < opts.Hops {
@@ -1725,6 +1831,7 @@ func graphRecallNovelty(score float64, distance int, sourceCount int, seedCount 
 
 func (run *graphRecallRun) associations(opts *graphRecallOptions) []graphRecallAssociation {
 	out := make([]graphRecallAssociation, 0, len(run.Nodes))
+	strongest := make(map[string]string, len(run.Nodes))
 	for id, node := range run.Nodes {
 		if !opts.IncludeSeeds {
 			if _, isOrigin := run.Origins[id]; isOrigin {
@@ -1740,7 +1847,12 @@ func (run *graphRecallRun) associations(opts *graphRecallOptions) []graphRecallA
 		bestSeed := ""
 		bestActivation := -1.0
 		for seed, trace := range node.Traces {
-			activations = append(activations, trace.Activation)
+			// A un solo hop la promessa è più forte del ritocco: seme × decay × arco.
+			if opts.Hops > 1 {
+				activations = append(activations, trace.reinforced())
+			} else {
+				activations = append(activations, trace.Activation)
+			}
 			sources = append(sources, graphRecallSourceView{
 				Seed:       seed,
 				Activation: graphRoundConfidence(trace.Activation),
@@ -1777,8 +1889,8 @@ func (run *graphRecallRun) associations(opts *graphRecallOptions) []graphRecallA
 			SourceCount: len(node.Traces),
 			Bridge:      len(node.Traces) > 1,
 			Sources:     sources,
-			Via:         run.path(id, bestSeed),
 		})
+		strongest[id] = bestSeed
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Score != out[j].Score {
@@ -1794,6 +1906,9 @@ func (run *graphRecallRun) associations(opts *graphRecallOptions) []graphRecallA
 	})
 	if len(out) > opts.Limit {
 		out = out[:opts.Limit]
+	}
+	for i := range out {
+		out[i].Via = run.path(out[i].ID, strongest[out[i].ID])
 	}
 	return out
 }
@@ -1832,14 +1947,15 @@ func (db *Database) graphHydrateAssociationEvidence(
 	}
 	hydrated := 0
 	for i := range associations {
+		if remaining <= 0 {
+			associations[i].Labels = db.graphNodeLabels(associations[i].ID)
+			continue
+		}
 		record, found, err := db.graphGetNode(associations[i].ID)
 		if err != nil || !found {
 			continue
 		}
 		associations[i].Labels = record.Labels
-		if remaining <= 0 {
-			continue
-		}
 		seen := make(map[string]struct{}, len(record.References)+len(associations[i].Via))
 		for _, reference := range record.References {
 			if remaining <= 0 {
@@ -2056,6 +2172,9 @@ type graphSimilarMatch struct {
 	SharedCount int      `json:"shared_count,omitempty"`
 	Shared      []string `json:"shared,omitempty"`
 	Labels      []string `json:"labels,omitempty"`
+	// links sono i legami letti per il confronto: GRAPH_SUGGEST ci trova i
+	// fatti da proporre senza rileggerli.
+	links []graphRecallLink
 }
 
 // handleGraphSimilar risponde a "che altro somiglia a questo?" senza vettori:
@@ -2141,6 +2260,9 @@ func (db *Database) handleGraphSimilar(args string) (string, error) {
 	matches, truncated, err := db.graphSimilarMatches(nodeID, &opts, useContext, useLexical)
 	if err != nil {
 		return "", err
+	}
+	for i := range matches {
+		matches[i].Labels = db.graphNodeLabels(matches[i].ID)
 	}
 	payload, err := graphEncodeJSON(matches)
 	if err != nil {
@@ -2396,6 +2518,7 @@ func (db *Database) graphSimilarMatches(
 	out := make([]graphSimilarMatch, 0, len(ranked))
 	for _, candidate := range ranked {
 		context := 0.0
+		var links []graphRecallLink
 		if base != nil && len(base.peers) > 0 {
 			if budget <= 0 {
 				truncated = true
@@ -2406,6 +2529,7 @@ func (db *Database) graphSimilarMatches(
 				}
 				budget -= len(candidateLinks) + 1
 				context = base.similarity(candidateLinks)
+				links = candidateLinks
 			}
 		}
 		lexical := lexicalScores[candidate]
@@ -2422,6 +2546,7 @@ func (db *Database) graphSimilarMatches(
 			Lexical:     graphRoundConfidence(lexical),
 			SharedCount: sharedCounts[candidate],
 			Shared:      sharedPeers,
+			links:       links,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -2432,13 +2557,6 @@ func (db *Database) graphSimilarMatches(
 	})
 	if len(out) > opts.Limit {
 		out = out[:opts.Limit]
-	}
-	for i := range out {
-		record, found, err := db.graphGetNode(out[i].ID)
-		if err != nil || !found {
-			continue
-		}
-		out[i].Labels = record.Labels
 	}
 	return out, truncated, nil
 }

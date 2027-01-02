@@ -387,3 +387,18 @@ test('query exposes joined completion and passes bound references and aliases ve
     assert.equal(exact.complete, true);
     assert.deepEqual(exact.payload, [{ value: 270 }]);
 });
+
+test('suggest lists relations once and reads proposals with their defaults', async () => {
+    assert.equal(
+        graph.buildSuggest({ id: 'n:1', types: ['lives', 'works'], direction: 'both', limit: 5, peers: 8 }),
+        'GRAPH_SUGGEST id=n:1 types=lives,works direction=both limit=5 peers=8',
+    );
+    const proposal = { type: 'lives', direction: 'out', id: 'rome', score: 0.4, support: 2, peers: ['a', 'b'] };
+    const conn = fakeConn(() =>
+        `SUCCESS,command=GRAPH_SUGGEST,id=n:1,count=1,peers=3,truncated=0,payload=${payloadOf([proposal])}`);
+    assert.deepEqual(await graph.suggest(conn, { id: 'n:1' }), {
+        suggestions: [{ ...proposal, existing: 0, labels: [] }], peers: 3, truncated: false,
+    });
+    assert.deepEqual(conn.lines, ['GRAPH_SUGGEST id=n:1']);
+    await assert.rejects(graph.suggest(fakeConn(() => 'ERROR,invalid_peers'), { id: 'n:1' }), /invalid_peers/);
+});

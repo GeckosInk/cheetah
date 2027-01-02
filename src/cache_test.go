@@ -1,6 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"sync"
 	"testing"
 )
@@ -177,26 +182,16 @@ func TestMainKeyRowCacheIsWriteThrough(t *testing.T) {
 		}
 		return e
 	}
-	// Due chiavi che cadono nello stesso posto della cache si sfrattano a
-	// vicenda: la lettura deve comunque tornare al file e restare corretta.
-	stripe, idx := table.rows.slotFor(1)
-	collider := uint64(0)
-	for k := uint64(2); k < 1<<24; k++ {
-		if s, i := table.rows.slotFor(k); s == stripe && i == idx {
-			collider = k
-			break
-		}
-	}
-	if collider == 0 {
-		t.Fatal("no colliding key found")
-	}
+	// Due pagine che cadono nella stessa casella si sfrattano a vicenda: la
+	// lettura deve comunque restare corretta.
+	collider := uint64(1 + mainKeyPages*mainKeyPageRows)
 	keys := []uint64{1, 2, 3, collider}
 	for i, key := range keys {
 		if err := table.WriteEntry(key, entry(byte(i+1))); err != nil {
 			t.Fatalf("WriteEntry(%d): %v", key, err)
 		}
 	}
-	for round := 0; round < 2; round++ {
+	for round := 0; round < 4; round++ {
 		for i, key := range keys {
 			got, err := table.ReadEntry(key)
 			if err != nil || got[0] != byte(i+1) {
@@ -214,5 +209,55 @@ func TestMainKeyRowCacheIsWriteThrough(t *testing.T) {
 	raw := make([]byte, MainKeysEntrySize)
 	if _, err := table.file.ReadAt(raw, 2*MainKeysEntrySize); err != nil || raw[0] != 9 {
 		t.Fatalf("write did not reach the file: %v %v", raw, err)
+	}
+}
+
+// Una pagina si riempie mentre altre sue righe vengono scritte: ogni lettura
+// successiva a una scrittura confermata deve vederla, anche quando la pagina è
+// stata letta dal file prima e pubblicata dopo.
+func TestMainKeyPagesStayCurrentWhileFilling(t *testing.T) {
+	manager := NewFileManager(0, nil)
+	defer manager.Close()
+	// Una casella sola: due pagine se la contendono di continuo.
+	table, err := newMainKeysTableWithCache(manager, t.TempDir()+"/main_keys.table", 1)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer table.Close()
+	const writers, rounds = 8, 400
+	var wg sync.WaitGroup
+	failures := make(chan string, writers)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for r := 1; r <= rounds; r++ {
+				// Righe proprie, su due pagine, anche oltre la fine del file.
+				key := uint64(w + (r%40)*writers)
+				if r%2 == 0 {
+					key += mainKeyPageRows
+				}
+				entry := make([]byte, MainKeysEntrySize)
+				binary.BigEndian.PutUint64(entry, uint64(w*rounds+r))
+				if err := table.WriteEntry(key, entry); err != nil {
+					failures <- err.Error()
+					return
+				}
+				if _, err := table.ReadEntry(uint64(r % (2 * mainKeyPageRows))); err != nil && !errors.Is(err, io.EOF) {
+					failures <- err.Error()
+					return
+				}
+				got, err := table.ReadEntry(key)
+				if err != nil || !bytes.Equal(got, entry) {
+					failures <- fmt.Sprintf("key %d: got %v want %v err %v", key, got, entry, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Fatal(failure)
 	}
 }

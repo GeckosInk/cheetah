@@ -109,6 +109,14 @@ class LiveServerTests(unittest.TestCase):
         self.assertGreaterEqual(graph.degree(self.conn, "ctx:weather")["degree"], 1)
         result = graph.recall(self.conn, ["ctx:weather"], hops=1)
         self.assertTrue(any(a["id"] == "term:rain" for a in result["associations"]))
+        graph.edge_set_batch(self.conn, [{"from": "ctx:sky", "to": "term:rain"}], type="evokes")
+        graph.edge_set_batch(self.conn, [{"from": "ctx:sky", "to": "term:blue"}], type="evokes")
+        found = graph.suggest(self.conn, "ctx:weather", types=["evokes"])
+        self.assertEqual(found["peers"], 1)
+        self.assertEqual(
+            [(s["type"], s["id"], s["peers"], s["existing"]) for s in found["suggestions"]],
+            [("evokes", "term:blue", ["ctx:sky"], 1)],
+        )
 
     def test_learned_words_lead_to_the_same_node(self) -> None:
         graph.set_node(self.conn, "word:river", props={"name": "river"})

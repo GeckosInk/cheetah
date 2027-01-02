@@ -35,7 +35,8 @@ other dense analytical slices must be served with predictable latency.
   is where correlations nobody asked for turn up. Free-text seeds resolve through a lexical index and
   declared synonym edges; cache hit rates adapt decay per query shape, while the optional
   `graph_recall_decay` prediction table learns a different carry rate per relation. `GRAPH_SIMILAR`
-  answers the sibling question, "what else behaves like this".
+  answers the sibling question, "what else behaves like this", and `GRAPH_SUGGEST` proposes the facts a
+  node probably has because the nodes like it do.
   Names stored under `props.name`/`title` and string aliases/search cues under
   `props.aliases`/`terms` also feed that index, so opaque node ids remain searchable.
   These fields have a separate 20-token budget (up to 16 values per field,
@@ -480,7 +481,7 @@ name  layer   PAIR_SET / PAIR_GET / PAIR_DEL …   byte prefixes in a trie → n
   ├─ views over one walk  PAIR_SCAN (names) · PAIR_SUMMARY (statistics) · PAIR_REDUCE (payloads)
   ├─ graph records        GRAPH_* — nodes/edges/adjacency under reserved \x01..\x05 prefixes
   ├─ record tables        RECORD — declared multi-field rows under the reserved \x06 prefix
-  ├─ recall               GRAPH_RECALL / GRAPH_SIMILAR / GRAPH_TERM_INDEX
+  ├─ recall               GRAPH_RECALL / GRAPH_SIMILAR / GRAPH_SUGGEST / GRAPH_TERM_INDEX
   ├─ learned words        GRAPH_WORDS — synonyms and translations, under the reserved \x09 prefix
   └─ association cache    GRAPH_CACHE — what recall learned, under the reserved \x07 prefix
 side tables   PREDICT_*                          prediction_<name>.table files, not the trie
@@ -901,6 +902,7 @@ ERROR,graph_query_parse_failed:left_node_must_be_anchored_by_id
 | `GRAPH_RECALL_STATUS <job_id>` | Retrieves that recall by id and reports state/progress. The equivalent generic form is `JOB status id=<job_id>`. |
 | `GRAPH_RECALL_FETCH <job_id>` | `PENDING` while it runs, then the `GRAPH_RECALL` response; consumes the job. `JOB fetch id=<job_id>` keeps `job=` on the terminal response for correlation. |
 | `GRAPH_SIMILAR id=<id> [by=context\|lexical\|all] [limit=] [precision=]` | **"What else behaves like this?"** — nodes with the same neighbours (distributional) or the same words in their id (lexical). No edge between them is required. |
+| `GRAPH_SUGGEST id=<id> [type=] [direction=] [limit=] [peers=] [precision=]` | **"What is probably true of this and not written?"** — links its similar nodes have and it lacks, with a score and who supports them. Nothing is written. |
 | `GRAPH_TERM_INDEX [action=stats\|rebuild\|drop] [limit=] [cursor=]` | Maintenance of the derived `\x05gt:` lexical index that free-text seeds resolve through. Token document frequencies give rare words more weight than generic ones; a bounded trigram + edit-distance fallback repairs misspellings. It is never authoritative: exact ids and synonym edges keep working without it, and `rebuild` is resumable through `next_cursor`. |
 | `GRAPH_WORDS learn\|get\|stats\|compare …` | **What words mean the same.** Teaches concepts, groups of words in any language (`river`, `fiume`, `río`); a free-text seed then also resolves to the nodes that say another word of its concept. Unlike `synonym` edges, which join two nodes, this joins spellings. `compare` scores how much two texts say the same. Forget with `DEL graph_words`. [Learned words](#learned-words-synonyms-and-translations). |
 | `GRAPH_CACHE stats\|config\|get\|links\|common\|put\|prune …` | **What recall learned.** A cache of *parallel, implicit tables* under `\x07gc:` holding the shortcuts and the convergences that earlier recalls paid for. It is never authoritative — erasing it changes no answer, only how long one takes. See [Association cache](#association-cache--what-recall-learned). |
@@ -1253,6 +1255,7 @@ price. The distinctions that actually matter:
   vs one you cannot (seeded, ranked, evidence-carrying).
 - **`GRAPH_RECALL` vs `GRAPH_SIMILAR`** — what is *around* these terms vs what *behaves like* this
   node.
+- **`GRAPH_SIMILAR` vs `GRAPH_SUGGEST`** — the nodes like this one vs the facts they have and it lacks.
 - **`GRAPH_EDGE_DEL` vs `confidence=ruled_out`** — forgetting vs recording an exclusion. Only the
   second keeps *"weren't you saying light blue?"* answerable.
 - **`GRAPH_EDGE_SET` vs `GRAPH_EDGE_SET_BATCH` vs `GRAPH_AMBIGUITY_SET`** — one edge, many
@@ -1589,6 +1592,7 @@ node that does not exist yet (disable with `autocreate=0`).
 | `GRAPH_RECALL seeds=<t>[,…] [precision=…] [hops=…] [min_sources=…] [references=0\|1] [reference_limit=…] […]` | `resolved`, `visited`, `expanded`, `references`, `count`, `bridges`, `truncated`, base `decay`, adaptive `cache_decay`, `decay_relations`, `decay_profile`, and `payload=` the resolved seeds plus the ranked associations. With `references=1`, each association may include complete stored sentences and episodic source payloads. See [associative recall](#associative-recall--graph_recall-graph_similar). |
 | `GRAPH_RECALL_ASYNC <same arguments>` / `GRAPH_RECALL_STATUS <job_id>` / `GRAPH_RECALL_FETCH <job_id>` | Submit, retrieve progress by id, then consume the final recall response. Generic `JOB status id=` / `JOB fetch id=` accept the same `graph_recall_<n>` id; the generic terminal response retains `job=`. |
 | `GRAPH_SIMILAR id=<id> [by=context\|lexical\|all] [limit=<n>]` | `count`, `truncated`, and `payload=` `[{id,score,context,lexical,shared_count,shared,labels}]`. |
+| `GRAPH_SUGGEST id=<id> [type=\|types=<t,…>] [direction=out\|in\|both] [limit=<n>] [peers=<n>] [precision=] [branch_limit=] [budget=]` | `count`, `peers` (similar nodes that voted), `truncated`, and `payload=` `[{type,direction,id,score,support,peers,existing,labels}]`. |
 | `GRAPH_TERM_INDEX [action=stats\|rebuild\|drop] [limit=<n>] [cursor=<tok>]` | `entries`/`enabled` plus `weighted`, indexed `nodes`, distinct `tokens`, and `trigrams` (stats); `nodes`+`terms`+`next_cursor` (rebuild); `removed` (drop). |
 | `GRAPH_WORDS learn concept=<id> words=<a,b,…> [weight=<n>] [mode=set\|add]` / `learn items=<base64 json[]> [mode=] [continue_on_error=0\|1]` | `requested`, `applied`, `words`, `failed`, and `payload=` `[{index,error}]` when some failed. |
 | `GRAPH_WORDS get word=<w> [limit=<n>]` / `get concept=<id>` / `stats` | `payload=` `{word,concepts:[{concept,weight}],associates:[{word,strength,indexed}]}` or `{concept,words:[{word,weight}]}`; `concepts`+`words` counts (stats). `ERROR,not_found` for the unknown. |
@@ -1820,6 +1824,8 @@ Scoring, in one line each:
   too, that strength counts to the fourth power.
 - **Convergence** combines the seeds in noisy-OR (`1 − Π(1 − aᵢ)`): a node two seeds each reach at
   0.55 scores **0.7975**, above either of their own direct neighbours. `bridge=true` marks it.
+- **Several routes** from one seed to the same node confirm it: past one hop, the score adds a quarter
+  of what the other routes bring. `sources[].activation` stays that of the best route.
 - **`distance`** is conceptual depth: crossing a synonym edge costs a hop but no distance, because an
   alias is not a different subject. The per-source `hops` still counts the real steps.
 - **`novelty` = score × distance/(distance+1) × sources/seeds** — high for a far node that several
@@ -1888,6 +1894,23 @@ SUCCESS,command=GRAPH_SIMILAR,id=cat:luna,count=1,truncated=0,payload=<base64>
 #                       "shared_count":2,"shared":["breed:siamese","city:berlin"]}]
 # context=1: identical neighbourhoods. lexical=0.294: `cat` out of {cat,luna,mia}, weighted by rarity
 ```
+
+`GRAPH_SUGGEST` goes one step further and answers "what is probably true of X that nobody wrote". The
+nodes most similar to X (32 by default, `peers=`) vote with their own links, and every link they have
+and X lacks comes back as a proposal:
+
+```text
+[cheetah_data/default]> GRAPH_SUGGEST id=cat:luna type=owned_by
+SUCCESS,command=GRAPH_SUGGEST,id=cat:luna,count=1,peers=1,truncated=0,payload=<base64>
+# payload decodes to: [{"type":"owned_by","direction":"out","id":"person:anna","score":0.777778,
+#                       "support":1,"peers":["cat:mia"]}]
+```
+
+`score` combines similarity, weight and confidence of every supporter; `support` counts them and `peers`
+names the strongest five. `existing` says how many links of that relation X already has, which for a
+relation with one value (a birthplace) means the proposal contradicts a known fact. `type=` and
+`direction=` (default `out`) choose what is proposed, not who counts as similar. A proposal is a guess:
+to keep one, write it with `GRAPH_EDGE_SET … confidence=`.
 
 Free-text seeds need the lexical index, which is maintained automatically on node writes. Candidate
 rows from revisions before frequency metadata remain exact-searchable and report `weighted=0`; a
@@ -2374,6 +2397,7 @@ Where the query language stops, and what to do about it:
 | "What comes to mind around X, Y, Z?" (no known relation) | `GRAPH_RECALL seeds=X,Y,Z` | the associative path: free-text seeds allowed, every hit carries its evidence |
 | "What do X and Y have to do with each other?" | `GRAPH_RECALL seeds=X,Y min_sources=2` | only what both reach; sort the result by `novelty` for the non-obvious ones |
 | "What else is like X?" | `GRAPH_SIMILAR id=X` | same neighbours or same words — no edge between them required |
+| "What is missing about X?" | `GRAPH_SUGGEST id=X` | facts of the nodes like X, scored; propose them, do not assert them |
 | "What do you remember overall?" | `PAIR_SUMMARY x01676e3a` / `PAIR_SCAN x01676e3a <limit>` | `x01676e3a` is the hex form of the reserved node namespace `\x01gn:` |
 
 Note on `RETURN nodes`: it returns the sorted unique ids of *all* endpoints of the matched edges,

@@ -77,7 +77,7 @@ func (store *shardedKeyStore) openSlot(slotID uint32) (*mainKeySlot, error) {
 	}
 
 	tablePath := store.tablePath(slotID)
-	table, err := newMainKeysTableWithCache(store.manager, tablePath, mainKeySlotRowsPerStripe)
+	table, err := newMainKeysTableWithCache(store.manager, tablePath, mainKeySlotPages)
 	if err != nil {
 		return nil, err
 	}

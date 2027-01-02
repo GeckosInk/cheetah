@@ -182,7 +182,7 @@ func TestPackedNodeGrowsThroughSlotClasses(t *testing.T) {
 func TestPackedNodeRejectsForeignSlot(t *testing.T) {
 	manager := NewFileManager(1, nil)
 	defer manager.Close()
-	store, err := openPairPackStore(manager, t.TempDir())
+	store, err := openPairPackStore(manager, t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

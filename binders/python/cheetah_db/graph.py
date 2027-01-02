@@ -66,6 +66,7 @@ __all__ = [
     "set_edge",
     "set_node",
     "similar",
+    "suggest",
     "term_index",
     "learn_words",
     "learned_words",
@@ -699,6 +700,43 @@ def similar(
             return []
         raise CheetahError(f"cheetah GRAPH_SIMILAR {node_id} failed: {response.reason}", response=response)
     return list(response.payload() or [])
+
+
+def suggest(
+    conn: Any,
+    node_id: str,
+    *,
+    types: Iterable[str] | None = None,
+    direction: str | None = None,
+    limit: int | None = None,
+    peers: int | None = None,
+    precision: float | str | None = None,
+    budget: int | None = None,
+) -> dict[str, Any]:
+    """Facts ``node_id`` probably has and the graph does not state.
+
+    They are the links its similar nodes have and it lacks, each with a ``score``, how many of
+    those nodes ``support`` it and, in ``existing``, how many links of that relation the node has
+    already. ``types`` filters what is proposed, never which nodes count as similar. Nothing is
+    written: turning a proposal into an edge is the caller's decision.
+    """
+    fields: dict[str, Any] = {
+        "id": normalize_id(node_id),
+        "types": ",".join(types) if types else None,
+        "direction": direction,
+        "limit": limit,
+        "peers": peers,
+        "precision": None if precision is None else _precision(precision),
+        "budget": budget,
+    }
+    response = conn.send(build_key_value_command("GRAPH_SUGGEST", fields))
+    if not response.ok:
+        raise CheetahError(f"cheetah GRAPH_SUGGEST {node_id} failed: {response.reason}", response=response)
+    return {
+        "suggestions": [{"existing": 0, "labels": [], **item} for item in response.payload() or []],
+        "peers": response.int_field("peers"),
+        "truncated": response.int_field("truncated") > 0,
+    }
 
 
 def term_index(

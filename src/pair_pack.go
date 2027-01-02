@@ -109,8 +109,10 @@ func decodePairPackSlotHeader(buf []byte) (pairPackSlotHeader, bool) {
 }
 
 type pairPackStore struct {
-	manager *FileManager
-	dir     string
+	// beforeWrite: vedi ManagedFileOptions.BeforeWrite.
+	beforeWrite func() error
+	manager     *FileManager
+	dir         string
 
 	segMu    sync.Mutex
 	segments [pairPackClasses]atomic.Pointer[[]*ManagedFile]
@@ -128,8 +130,8 @@ type pairPackStore struct {
 	retired  []uint32
 }
 
-func openPairPackStore(manager *FileManager, dir string) (*pairPackStore, error) {
-	store := &pairPackStore{manager: manager, dir: dir}
+func openPairPackStore(manager *FileManager, dir string, beforeWrite func() error) (*pairPackStore, error) {
+	store := &pairPackStore{manager: manager, dir: dir, beforeWrite: beforeWrite}
 	if err := store.loadState(); err != nil {
 		return nil, err
 	}
@@ -284,6 +286,7 @@ func (s *pairPackStore) segment(class uint8, slot uint32) (*ManagedFile, int64, 
 		FlushInterval:    25 * time.Millisecond,
 		SectorSize:       defaultSectorSize,
 		MaxCachedSectors: pairPackSectors[class],
+		BeforeWrite:      s.beforeWrite,
 	})
 	if err != nil {
 		return nil, 0, err

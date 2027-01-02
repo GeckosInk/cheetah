@@ -69,6 +69,31 @@ class EncodingTests(unittest.TestCase):
         self.assertEqual(result["applied"], 2)
         self.assertIn("type=evokes", self.conn.commands[-1])
 
+    def test_suggest_sends_its_options_and_fills_in_defaults(self) -> None:
+        proposal = {"type": "lives", "direction": "out", "id": "rome", "score": 0.4, "support": 2, "peers": ["a"]}
+        payload = base64.b64encode(json.dumps([proposal]).encode()).decode()
+
+        class Scripted:
+            lines: list[str] = []
+            reply = f"SUCCESS,command=GRAPH_SUGGEST,id=n:1,count=1,peers=3,truncated=1,payload={payload}"
+
+            def send(self, line: str):
+                self.lines.append(line)
+                return parse_response(self.reply)
+
+        conn = Scripted()
+        found = graph.suggest(conn, "n:1", types=["lives", "works"], direction="both", limit=5, peers=8)
+        self.assertEqual(
+            conn.lines, ["GRAPH_SUGGEST id=n:1 types=lives,works direction=both limit=5 peers=8"]
+        )
+        self.assertEqual(
+            found,
+            {"suggestions": [{**proposal, "existing": 0, "labels": []}], "peers": 3, "truncated": True},
+        )
+        conn.reply = "ERROR,invalid_peers"
+        with self.assertRaises(CheetahError):
+            graph.suggest(conn, "n:1")
+
     def test_degree_of_an_unwritten_node_is_zero(self) -> None:
         self.assertEqual(graph.degree(self.conn, "n:absent")["degree"], 0)
 

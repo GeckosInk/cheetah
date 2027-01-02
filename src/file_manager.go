@@ -49,6 +49,10 @@ type ManagedFileOptions struct {
 	FlushInterval    time.Duration
 	SectorSize       int64
 	MaxCachedSectors int
+	// BeforeWrite gira prima di ogni scrittura su disco di questo file, dopo che
+	// i byte da scrivere sono stati fissati. Porta al sistema operativo ciò a cui
+	// quei byte rimandano; se fallisce, la scrittura non avviene.
+	BeforeWrite func() error
 }
 
 type cachePolicyConfig struct {
@@ -1168,6 +1172,11 @@ func (mf *ManagedFile) writeDirect(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	defer lease.release()
+	if mf.opts.BeforeWrite != nil {
+		if err := mf.opts.BeforeWrite(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := file.WriteAt(p, off)
 	if err == nil {
 		mf.touch()
@@ -1432,6 +1441,12 @@ func (mf *ManagedFile) flushEntry(file *os.File, key uint64) bool {
 	mf.cacheMu.RUnlock()
 	if !dirty {
 		return true
+	}
+	if mf.opts.BeforeWrite != nil {
+		if err := mf.opts.BeforeWrite(); err != nil {
+			logErrorf("flush %s: %v", mf.path, err)
+			return false
+		}
 	}
 	if _, err := file.WriteAt(buf, int64(key)*mf.sectorSize); err != nil {
 		return false

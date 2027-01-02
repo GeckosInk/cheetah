@@ -97,7 +97,7 @@ func (db *Database) convertPairNodes(progress func(done, total int)) (pairConver
 	if err := writeFileDurable(marker, []byte(pairConvertMarkerMagic)); err != nil {
 		return res, err
 	}
-	pack, err := openPairPackStore(db.fileManager, db.pairDir)
+	pack, err := openPairPackStore(db.fileManager, db.pairDir, db.flushJumps)
 	if err != nil {
 		return res, err
 	}
@@ -206,7 +206,7 @@ func (c *pairConverter) commitLocked() error {
 		manager: c.old.manager,
 		tracker: c.old.tracker,
 		dir:     c.old.dir,
-		opts:    pairNodeFileOptions(c.span, pairListEligible(c.span, true, db.pairListMaxBytes)),
+		opts:    pairNodeFileOptions(c.span, pairListEligible(c.span, true, db.pairListMaxBytes), db.flushJumps),
 		pack:    c.pack,
 		views:   c.old.views,
 	}

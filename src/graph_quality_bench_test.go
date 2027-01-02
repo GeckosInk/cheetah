@@ -491,8 +491,29 @@ func TestGraphSimilarHeldOutFacts(t *testing.T) {
 	}
 	db, _ := qualityBenchDatabase(t, 2)
 	qualityWriteEdges(t, db, items)
+	stated := make(map[[2]string]bool, len(known))
+	for fact := range known {
+		stated[[2]string{fact.Type, fact.To}] = true
+	}
+	// Un fatto che nessun altro soggetto ha non si può proporre: reachable dice
+	// quanti dei nascosti sono alla portata.
+	reachable, suggested, typed := 0, 0, 0
+	proposed := func(fact qualityTriple, options string) int {
+		resp := qualityExec(t, db, "GRAPH_SUGGEST id="+fact.From+" limit=10"+options)
+		for _, item := range decodeQualityPayload[[]graphSuggestion](t, resp) {
+			if item.Type == fact.Type && item.ID == fact.To {
+				return 1
+			}
+		}
+		return 0
+	}
 	hits := 0
 	for _, fact := range held {
+		if stated[[2]string{fact.Type, fact.To}] {
+			reachable++
+		}
+		suggested += proposed(fact, "")
+		typed += proposed(fact, " type="+fact.Type)
 		resp := qualityExec(t, db, "GRAPH_SIMILAR id="+fact.From+" by=context limit=10")
 		for _, match := range decodeQualityPayload[[]graphSimilarMatch](t, resp) {
 			if known[qualityTriple{match.ID, fact.Type, fact.To}] {
@@ -502,4 +523,5 @@ func TestGraphSimilarHeldOutFacts(t *testing.T) {
 		}
 	}
 	t.Logf("similar held-out queries=%d hits@10=%d", len(held), hits)
+	t.Logf("suggest held-out queries=%d reachable=%d hits@10=%d with_type@10=%d", len(held), reachable, suggested, typed)
 }

@@ -1563,6 +1563,26 @@ func (db *Database) graphGetNode(id string) (GraphNodeRecord, bool, error) {
 	return record, true, nil
 }
 
+// graphNodeLabels legge solo le label di un nodo. Un nodo che manca o non si
+// legge non ne ha: serve a completare una risposta, non a deciderla.
+func (db *Database) graphNodeLabels(id string) []string {
+	key, err := db.getPairValue(graphNodePairKey(id))
+	if err != nil {
+		return nil
+	}
+	payload, _, err := db.sharedValuePayload(key)
+	if err != nil || !bytes.Contains(payload, []byte(`"labels"`)) {
+		return nil
+	}
+	var record struct {
+		Labels []string `json:"labels"`
+	}
+	if json.Unmarshal(payload, &record) != nil {
+		return nil
+	}
+	return record.Labels
+}
+
 func (db *Database) graphGetEdge(fromID string, toID string, edgeType string, directed bool) (GraphEdgeRecord, bool, error) {
 	pairKey := graphEdgePairKey(fromID, toID, edgeType, directed)
 	return db.graphGetEdgeByPairKey(pairKey)
@@ -1602,7 +1622,7 @@ func (db *Database) graphLoadEdge(pairKey []byte) (*graphEdgeMemo, error) {
 		}
 		return nil, err
 	}
-	payload, err := db.readValuePayload(key)
+	payload, _, err := db.sharedValuePayload(key)
 	if err != nil {
 		return nil, err
 	}
@@ -1626,7 +1646,7 @@ func (db *Database) graphLoadEdge(pairKey []byte) (*graphEdgeMemo, error) {
 // Un puntatore di adiacenza riciclato non deve portare fuori dal
 // vicinato richiesto, nemmeno durante una recall o una cancellazione.
 func (db *Database) graphAdjacentEdge(row PairScanResult) (GraphEdgeRecord, bool, error) {
-	name, err := db.readValuePayload(row.Key)
+	name, _, err := db.sharedValuePayload(row.Key)
 	if err != nil || !bytes.HasPrefix(name, []byte(graphEdgePrefix)) {
 		return GraphEdgeRecord{}, false, err
 	}

@@ -25,30 +25,19 @@ type MainKeysTable struct {
 	path  string
 	locks []sync.RWMutex // Lock striping
 
-	// rows è una cache write-through delle righe, direct-mapped e divisa per
-	// stripe (vedi mainKeyRowCache). Il file resta senza cache di settore di
-	// proposito: una riga di main_keys va al sistema operativo *prima* che il
-	// nome nel trie che la indica venga scritto, e una cache write-back
-	// romperebbe quell'ordine dopo un crash del processo. Qui la scrittura
-	// resta un pwrite immediato; la cache risparmia solo la lettura, che
-	// senza di essa era una syscall per ogni payload letto (il 40% della CPU
-	// di un GRAPH_RECALL).
-	rows *mainKeyRowCache
+	// rows è la cache write-through delle righe (key_pages.go). Il file resta
+	// senza cache di settore di proposito: una riga di main_keys va al sistema
+	// operativo *prima* che il nome nel trie che la indica venga scritto, e una
+	// cache write-back romperebbe quell'ordine dopo un crash del processo. Qui la
+	// scrittura resta un pwrite immediato; la cache risparmia solo la lettura.
+	rows *mainKeyPageCache
 }
-
-// Righe per stripe della cache di main_keys: 1024 stripe × 64 = 65.536 righe
-// (~1,5 MiB) per la tabella principale; una corsia del sharding ne tiene
-// meno, perché le corsie attive sono tante quante gli scrittori concorrenti.
-const (
-	mainKeyRowsPerStripe     = 64
-	mainKeySlotRowsPerStripe = 8
-)
 
 func NewMainKeysTable(manager *FileManager, path string) (*MainKeysTable, error) {
-	return newMainKeysTableWithCache(manager, path, mainKeyRowsPerStripe)
+	return newMainKeysTableWithCache(manager, path, mainKeyPages)
 }
 
-func newMainKeysTableWithCache(manager *FileManager, path string, rowsPerStripe int) (*MainKeysTable, error) {
+func newMainKeysTableWithCache(manager *FileManager, path string, pages int) (*MainKeysTable, error) {
 	opts := ManagedFileOptions{
 		CacheEnabled:     false,
 		SectorSize:       defaultSectorSize,
@@ -58,11 +47,14 @@ func newMainKeysTableWithCache(manager *FileManager, path string, rowsPerStripe 
 	if err != nil {
 		return nil, err
 	}
+	canGrow := func() bool {
+		return manager == nil || manager.monitor == nil || manager.monitor.Snapshot().MemoryPressure < 0.85
+	}
 	return &MainKeysTable{
 		file:  file,
 		path:  path,
 		locks: make([]sync.RWMutex, KeyStripeCount),
-		rows:  newMainKeyRowCache(rowsPerStripe),
+		rows:  newMainKeyPageCache(pages, canGrow),
 	}, nil
 }
 
@@ -107,15 +99,15 @@ func (t *MainKeysTable) Close() {
 // scritture sulla stessa riga per tutta la lettura dal file, quindi ciò che
 // finisce in cache è sempre il contenuto corrente.
 func (t *MainKeysTable) readEntryFromFile(key uint64) ([]byte, error) {
-	if entry, ok := t.rows.get(key); ok {
+	entry := make([]byte, MainKeysEntrySize)
+	if t.rows.get(key, entry) {
 		return entry, nil
 	}
-	entry := make([]byte, MainKeysEntrySize)
-	if _, err := t.file.ReadAt(entry, int64(key)*MainKeysEntrySize); err != nil {
+	if loaded, err := t.rows.load(t.file, key, entry); err != nil || loaded {
 		return entry, err
 	}
-	t.rows.put(key, entry)
-	return entry, nil
+	_, err := t.file.ReadAt(entry, int64(key)*MainKeysEntrySize)
+	return entry, err
 }
 
 func (t *MainKeysTable) writeEntryToFile(key uint64, entry []byte) error {
@@ -126,89 +118,8 @@ func (t *MainKeysTable) writeEntryToFile(key uint64, entry []byte) error {
 		t.rows.drop(key)
 		return err
 	}
-	t.rows.put(key, entry)
+	t.rows.store(key, entry)
 	return nil
-}
-
-// mainKeyRowCache è direct-mapped: ogni riga ha un solo posto possibile, e
-// quel posto appartiene alla stessa stripe della riga, così il lock della
-// stripe serializza già scritture e letture della riga. Il mutex per stripe
-// protegge solo il posto, conteso tra righe diverse della stessa stripe
-// (due lettori in RLock possono riempirlo insieme).
-type mainKeyRowCache struct {
-	perStripe int
-	stripes   []mainKeyRowStripe
-}
-
-type mainKeyRowStripe struct {
-	mu    sync.Mutex
-	slots []mainKeyRowSlot
-}
-
-type mainKeyRowSlot struct {
-	key   uint64
-	valid bool
-	entry [MainKeysEntrySize]byte
-}
-
-func newMainKeyRowCache(perStripe int) *mainKeyRowCache {
-	if perStripe <= 0 {
-		return nil
-	}
-	return &mainKeyRowCache{perStripe: perStripe, stripes: make([]mainKeyRowStripe, KeyStripeCount)}
-}
-
-func (c *mainKeyRowCache) slotFor(key uint64) (*mainKeyRowStripe, int) {
-	h := mainKeyHash(key)
-	stripe := &c.stripes[h%KeyStripeCount]
-	return stripe, int((h / KeyStripeCount) % uint64(c.perStripe))
-}
-
-func (c *mainKeyRowCache) get(key uint64) ([]byte, bool) {
-	if c == nil {
-		return nil, false
-	}
-	stripe, idx := c.slotFor(key)
-	stripe.mu.Lock()
-	defer stripe.mu.Unlock()
-	if stripe.slots == nil {
-		return nil, false
-	}
-	slot := &stripe.slots[idx]
-	if !slot.valid || slot.key != key {
-		return nil, false
-	}
-	entry := make([]byte, MainKeysEntrySize)
-	copy(entry, slot.entry[:])
-	return entry, true
-}
-
-func (c *mainKeyRowCache) put(key uint64, entry []byte) {
-	if c == nil || len(entry) != MainKeysEntrySize {
-		return
-	}
-	stripe, idx := c.slotFor(key)
-	stripe.mu.Lock()
-	if stripe.slots == nil {
-		stripe.slots = make([]mainKeyRowSlot, c.perStripe)
-	}
-	slot := &stripe.slots[idx]
-	slot.key = key
-	slot.valid = true
-	copy(slot.entry[:], entry)
-	stripe.mu.Unlock()
-}
-
-func (c *mainKeyRowCache) drop(key uint64) {
-	if c == nil {
-		return
-	}
-	stripe, idx := c.slotFor(key)
-	stripe.mu.Lock()
-	if stripe.slots != nil && stripe.slots[idx].key == key {
-		stripe.slots[idx].valid = false
-	}
-	stripe.mu.Unlock()
 }
 
 // --- ValuesTable ---
@@ -731,12 +642,13 @@ func pairListEligible(branchCount int, adaptive bool, listMaxBytes int) bool {
 
 // pairNodeFileOptions sono le opzioni di un nodo con file proprio. Only nodes
 // that start dense reserve the array up front; LIST nodes grow on demand.
-func pairNodeFileOptions(branchCount int, listEligible bool) ManagedFileOptions {
+func pairNodeFileOptions(branchCount int, listEligible bool, beforeWrite func() error) ManagedFileOptions {
 	opts := ManagedFileOptions{
 		CacheEnabled:     true,
 		FlushInterval:    25 * time.Millisecond,
 		SectorSize:       defaultSectorSize,
 		MaxCachedSectors: 128,
+		BeforeWrite:      beforeWrite,
 	}
 	if !listEligible {
 		opts.PreallocateSize = pairDenseFileBytes(branchCount)

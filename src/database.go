@@ -85,6 +85,7 @@ type Database struct {
 	jumpDataFile     *os.File // handle persistente, aperto una volta sola
 	jumpIndexFile    *os.File
 	jumpDataEnd      int64                     // coda del file append-only, tenuta in memoria
+	jumpBuffer       jumpWriteBuffer           // scritture non ancora date al sistema operativo
 	jumpNodes        atomic.Pointer[jumpCache] // letto senza jumpMu da loadJump
 	jumpStoreReady   bool
 	jumpLegacyFiles  bool // la cartella conteneva jump nel vecchio formato a file singolo
@@ -92,8 +93,10 @@ type Database struct {
 	predictStore     *PredictionManager
 	recordStore      *RecordManager
 	graphCache       *graphCacheStore
-	graphTermMu      sync.Mutex // Serializza contatori/grammi derivati dell'indice lessicale.
-	graphWordsMu     sync.Mutex // Serializza le lezioni sulle parole (graph_words.go).
+	graphTermMu      sync.Mutex                      // Serializza contatori/grammi derivati dell'indice lessicale.
+	graphTermCounts  atomic.Uint64                   // Avanza a ogni contatore riscritto: vedi graphTermRepairs.
+	graphRepairs     pagedIndex[graphTermRepairMemo] // Correzioni già calcolate, per parola.
+	graphWordsMu     sync.Mutex                      // Serializza le lezioni sulle parole (graph_words.go).
 	protocolProfiles *numericProfileStore
 	clusterMessenger *ClusterMessenger
 	jobs             *microJobManager
@@ -548,11 +551,11 @@ func NewDatabase(name, path string, monitor *ResourceMonitor, cfg DatabaseConfig
 		manager: fileManager,
 		tracker: db.pairTableCache,
 		dir:     pairDir,
-		opts:    pairNodeFileOptions(codec.branchCount, pairListEligible(codec.branchCount, pairFmt.adaptive, pairFmt.listMaxBytes)),
+		opts:    pairNodeFileOptions(codec.branchCount, pairListEligible(codec.branchCount, pairFmt.adaptive, pairFmt.listMaxBytes), db.flushJumps),
 		views:   views,
 	}
 	if pairFmt.packed {
-		nodes.pack, err = openPairPackStore(fileManager, pairDir)
+		nodes.pack, err = openPairPackStore(fileManager, pairDir, db.flushJumps)
 		if err != nil {
 			return nil, err
 		}
@@ -669,7 +672,12 @@ func (db *Database) shutdown() error {
 	if err := db.pairNodes.Load().pack.saveFree(); err != nil {
 		firstErr = err
 	}
-	db.closeJumpStore()
+	if err := db.closeJumpStore(); err != nil {
+		logErrorf("closing jumps of %s: %v", db.name, err)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	if db.predictStore != nil {
 		db.predictStore.Close()
 	}
@@ -1638,7 +1646,7 @@ func commandSkipsWriteGate(command, args string) bool {
 	switch command {
 	case "READ", "PAIR_GET", "PAIR_SCAN", "PAIR_SUMMARY", "PAIR_REDUCE",
 		"GRAPH_NODE_GET", "GRAPH_EDGE_GET", "GRAPH_NEIGHBORS", "GRAPH_DEGREE", "GRAPH_NEIGHBOR_TYPES",
-		"GRAPH_QUERY", "GRAPH_RECALL", "GRAPH_SIMILAR", "GRAPH_AMBIGUITY_GET",
+		"GRAPH_QUERY", "GRAPH_RECALL", "GRAPH_SIMILAR", "GRAPH_SUGGEST", "GRAPH_AMBIGUITY_GET",
 		"PREDICT_QUERY", "SYSTEM_STATS", "LOG_FLUSH", "CLUSTER_STATUS", "ALIAS":
 		return true
 	case "BATCH", "JOB", "PAIR_PACK",
@@ -1918,6 +1926,8 @@ func (db *Database) ExecuteCommand(line string) (string, error) {
 		response, err = db.handleGraphRecall(args)
 	case command == "GRAPH_SIMILAR":
 		response, err = db.handleGraphSimilar(args)
+	case command == "GRAPH_SUGGEST":
+		response, err = db.handleGraphSuggest(args)
 	case command == "GRAPH_TERM_INDEX":
 		response, err = db.handleGraphTermIndex(args)
 	case command == "GRAPH_AMBIGUITY_SET":
@@ -1981,6 +1991,10 @@ func (db *Database) ExecuteCommand(line string) (string, error) {
 			break
 		}
 		db.graphCache.flushPending()
+		if err = db.flushJumps(); err != nil {
+			response = "ERROR,jump_flush_failed"
+			break
+		}
 		count := db.fileManager.ForceCheckpoint(cpOpts)
 		response = fmt.Sprintf("SUCCESS,file_checkpoint_flushed=%d", count)
 	default:
@@ -2979,29 +2993,39 @@ func (db *Database) reduceWithPayload(prefix []byte, limit int, cursor []byte, i
 }
 
 func (db *Database) readValuePayload(key uint64) ([]byte, error) {
+	payload, shared, err := db.sharedValuePayload(key)
+	if shared {
+		payload = cloneBytes(payload)
+	}
+	return payload, err
+}
+
+// sharedValuePayload legge un payload senza copiarlo quando è in cache (shared):
+// chi lo riceve non deve modificarlo.
+func (db *Database) sharedValuePayload(key uint64) (payload []byte, shared bool, err error) {
 	entry, err := db.readMainKeyEntry(key)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	valueSize := readValueSize(entry)
 	if valueSize == 0 {
-		return nil, fmt.Errorf("key %d has no payload", key)
+		return nil, false, fmt.Errorf("key %d has no payload", key)
 	}
 	location := DecodeValueLocationIndex(entry[ValueSizeBytes:])
-	if payload, ok := db.getCachedPayload(valueSize, location); ok {
-		return payload, nil
+	if payload, ok := db.payloadCache.Shared(makePayloadCacheKey(valueSize, location)); ok {
+		return payload, true, nil
 	}
 	table, err := db.getValuesTable(valueSize, location.TableID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	payload := make([]byte, int(valueSize))
+	payload = make([]byte, int(valueSize))
 	offset := int64(location.EntryID) * int64(valueSize)
 	if _, err := table.ReadAt(payload, offset); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	db.cachePayload(valueSize, location, payload)
-	return payload, nil
+	return payload, false, nil
 }
 
 func (db *Database) insertPayloadBytes(value []byte) (uint64, error) {

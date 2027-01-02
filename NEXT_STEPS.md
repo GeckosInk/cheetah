@@ -7,7 +7,7 @@
 - ~~**Hippocampus, consolidation step.**~~ — shipped, and deliberately *not* as derived edges. Writing `recalled_with` edges into the graph would have made recall's own echoes indistinguishable from asserted facts, and every consumer of `GRAPH_NEIGHBORS` would have started seeing them. What shipped instead is a cache in its own reserved namespace (`\x07gc:`, see *AGENTS.md → Graph association cache*): the same co-activation signal, stored where nothing mistakes it for the graph, and erasable without loss. The decay/forgetting rule the entry asked for is there too, running continuously rather than on request.
   The reopen counter and cross-database capacity follow-ons have shipped (see *Done*).
 - **Optional: per-node stride widening.** The adaptive container already removes the memory cost of a wide stride. The remaining half of "dynamic indexing" is letting an individual hot node widen its stride (1 → 2 bytes) to halve subtree depth, which requires re-chunking that node's children and jump segments — high regression risk in the trie mutation paths, so it was deliberately deferred.
-- **Command-path performance, next round** (measured with [`BenchmarkCommandMix`](src/command_perf_bench_test.go) and [`TestGraphQualityBenchmark`](src/graph_quality_bench_test.go); the first two rounds are under *Done*). (a) A free-text `GRAPH_RECALL` over a sentence takes about 2 ms, against 0.3 ms from exact ids: the difference is seed resolution, which reads up to 512 candidate rows per token. (b) A recall over a new seed set still writes its convergence and any admitted shortcut before it answers. (c) `INSERT`/`EDIT` are bound by the synchronous main-key `pwrite`, which is deliberate (see *AGENTS.md → Main-key rows are cached write-through*); a group-commit or WAL is the way to amortize it without breaking the row-before-pair ordering.
+- **Command-path performance, next round** (measured with [`BenchmarkCommandMix`](src/command_perf_bench_test.go) and [`TestGraphQualityBenchmark`](src/graph_quality_bench_test.go); the first two rounds are under *Done*). (a) A free-text `GRAPH_RECALL` over a sentence takes about 1.2 ms, against 0.2 ms from exact ids: the difference is seed resolution, which reads up to 512 candidate rows per token. (b) A recall over a new seed set still writes its convergence and any admitted shortcut before it answers. (c) `INSERT`/`EDIT` are bound by the synchronous main-key `pwrite`, which is deliberate (see *AGENTS.md → Main-key rows are cached write-through*); a group-commit or WAL is the way to amortize it without breaking the row-before-pair ordering.
 - Persist cluster fork overrides and gossip snapshots to disk so scheduler reassignments survive restarts and peers can recover state after downtime.
 - Extend the cluster messenger to ship actual fork data (trie payloads + prediction tables) when reassigning shards, not just metadata.
 - Add optional reducer digests (entropy / CDF / rolling hashes) and trie-level rolling-hash mirrors for fast Top-K / similarity scans.
@@ -110,6 +110,20 @@ it *before* the `SCAN` refactor, with expectations captured from a server runnin
 the way the `DEL`/`JOB` expectations were.
 
 # Done (implemented + verified by tests — do not re-add):
+- **Recall ranks better, proposes missing facts, and costs less.** A node that one seed reaches by several
+  routes now outranks one it reaches by a single route ([`graph_recall.go`](src/graph_recall.go)). The weight
+  was chosen on the WebNLG validation split and checked on the test split: context completion nDCG@10
+  0.544 → 0.573, MRR 0.638 → 0.675, recall@10 0.694 → 0.713, recall@30 0.951 → 0.948; free text recall@10
+  0.941 → 0.950. Damping hubs per relation instead of per node was tried and gave nothing.
+  `GRAPH_SUGGEST` ([`graph_suggest.go`](src/graph_suggest.go)) proposes the facts a node's similar nodes
+  have and it lacks: see `TestGraphSimilarHeldOutFacts` for the hidden facts it recovers. A command for the
+  path between two nodes was considered and not added: `GRAPH_RECALL`'s `via` and `GRAPH_QUERY HOPS` answer it.
+  Speed, medians of three alternating runs against `cdd49f0` on an M1 Pro: repeated `PAIR_SET` 6.7 → 0.66 µs
+  and fresh `PAIR_SET` 10.3 → 4.5 µs (jump records wait in memory and are written together, always before the
+  node that names them); free-text recall p50 1.90 → 1.17 ms (typo repairs are remembered, tokens are read
+  from keys, fewer allocations); community recall 1.07 → 0.80 ms; WebNLG load 3,032 → 3,757 edges/s and
+  synthetic load 8,436 → 9,983. Runs varied by up to 2×, so read small differences as noise.
+  — [`jump_buffer_test.go`](src/jump_buffer_test.go), [`graph_suggest_test.go`](src/graph_suggest_test.go).
 - **Unicode text, server and binders.** Words keep their combining marks, a word written without accents
   finds the accented one (`equivoco` → `equìvoco`), and names may use any script
   ([`text_unicode.go`](src/text_unicode.go)). The Node binder sent `ì` as a byte that is not UTF-8 and cut
