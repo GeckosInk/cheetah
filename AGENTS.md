@@ -2208,7 +2208,7 @@ for a dead socket; replies are read in 64 KiB blocks into a buffer that keeps wh
 and is dropped with the socket — one `recv(1)` per byte made a 183 KB `GRAPH_RECALL` reply take 279 ms
 instead of 19 ms; `ThreadLocalClientPool`, one socket per thread, retaining registered client
 objects across `close_all()` so post-reset reconnects remain owned), the free-function layers
-[`kv.py`](binders/python/cheetah_db/kv.py) (including `PAIR_PUT_BATCH`),
+[`kv.py`](binders/python/cheetah_db/kv.py) (including `PAIR_PUT_BATCH` and ordered `get_json_batch` reads),
 [`graph.py`](binders/python/cheetah_db/graph.py) (the whole `GRAPH_*` surface, including
 `recall_async`/`fetch_recall`/`await_recall` by job id, and optional `query()["complete"]`
 for joined/selected results),
@@ -2244,14 +2244,14 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
   `BATCH` must explicitly send `continue_on_error=1` when using the binders' continue-by-default API;
   omission means stop-on-error to the server.
 - **Tests:** `python3 -m unittest discover -s tests -t .` from
-  [`binders/python/`](binders/python/) — 211 tests (193 passing + 18 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
+  [`binders/python/`](binders/python/) — 213 tests (194 passing + 19 opt-in integration tests skipped by default): codec, key primitives, the binary codec and the `ALIAS` layer
   ([`tests/test_binary.py`](binders/python/tests/test_binary.py)), KV/graph/record/job
   and database-operation call shapes, and `CheetahDatabase` against an in-memory stand-in
   ([`tests/fakes.py`](binders/python/tests/fakes.py), which reproduces enough record-table semantics
   to be worth asserting against: append-only offsets, a drop that leaves a hole, a short row reading
   null, and a compaction that bumps a generation). `CHEETAH_INTEGRATION=1` additionally builds the
   server, boots it on a free port in a temporary data directory and round-trips against it
-  (18 tests, [`tests/test_integration.py`](binders/python/tests/test_integration.py), three of them
+  (19 tests, [`tests/test_integration.py`](binders/python/tests/test_integration.py), three of them
   driving the binder over a binary connection and proving a table's numeric profile is shared by
   every client). Not part of
   `go test ./src`. The stale-binary trap noted for the Node binder applies here too.
@@ -2280,6 +2280,10 @@ Plus [`keys.py`](binders/python/cheetah_db/keys.py),
 ---
 
 ## Features and recurring development pitfalls
+
+Python `kv.get_json_batch` uses existing `BATCH PAIR_GET` and `BATCH READ` operations.
+Each page preserves input order, duplicates and missing positions. Reads across the two
+operations have the same consistency limits as `get_json`. Covered by Python KV and integration tests.
 
 ### Key/value store — Shipped
 
@@ -3083,7 +3087,7 @@ seen in old docs are **client-side**; the server does not read them.
 | Node binder against a live server (KV, batch, scan paging, recall, reset, pipelining, text/binary query completion/distinct/count) | [`binders/nodejs/test/integration.test.js`](binders/nodejs/test/integration.test.js) (`CHEETAH_INTEGRATION=1`) |
 | Python binder: response grammar, `value=` to end of line, `x<HEX>` escaping, verbatim cursors | [`binders/python/tests/test_protocol.py`](binders/python/tests/test_protocol.py) (`python3 -m unittest`) |
 | Python binder: fixed-width hex ordering, integer bucketing and tolerance sweeps | [`binders/python/tests/test_keys.py`](binders/python/tests/test_keys.py) |
-| Python binder: two-step write, `PAIR_PUT_BATCH` item escaping and partial-batch refusal, cursor paging | [`binders/python/tests/test_kv.py`](binders/python/tests/test_kv.py) |
+| Python binder: ordered JSON batch reads, two-step write, `PAIR_PUT_BATCH` item escaping and partial-batch refusal, cursor paging | [`binders/python/tests/test_kv.py`](binders/python/tests/test_kv.py) |
 | Python binder: `GRAPH_*` encoding, clamped recall bounds, batched noisy-OR merge, detached recall retrieval by id, query completion/aliases | [`binders/python/tests/test_graph.py`](binders/python/tests/test_graph.py) |
 | Python binder: `JOB` submit/poll/fetch, consumed job, failure and timeout | [`binders/python/tests/test_jobs.py`](binders/python/tests/test_jobs.py) |
 | Python binder: socket handshake, reconnect, inactivity grace, block reads and split lines, thread-local pool and post-reset close ownership | [`binders/python/tests/test_client.py`](binders/python/tests/test_client.py) |

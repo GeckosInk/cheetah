@@ -50,6 +50,7 @@ __all__ = [
     "get_absolute_key",
     "get_bytes",
     "get_json",
+    "get_json_batch",
     "get_value",
     "insert",
     "pair_get",
@@ -236,13 +237,51 @@ def put_json(conn: Any, key: str | bytes, value: Any, *, upsert: bool = False) -
 
 
 def get_json(conn: Any, key: str | bytes) -> Any:
-    raw = get_value(conn, key)
+    return _json_value(key, get_value(conn, key))
+
+
+def _json_value(key: str | bytes, raw: str | None) -> Any:
     if raw is None:
         return None
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
         raise CheetahError(f"cheetah value at {key!r} is not JSON: {exc}") from exc
+
+
+def get_json_batch(conn: Any, keys: Sequence[str | bytes], *, chunk_size: int = 128) -> list[Any]:
+    """Ordered JSON point reads in two round trips per page. Missing values yield None."""
+    from .batch import BATCH_MAX_ITEMS, CheetahBatchError, run_batch
+
+    if not 1 <= chunk_size <= BATCH_MAX_ITEMS:
+        raise ValueError(f"chunk_size must be between 1 and {BATCH_MAX_ITEMS}")
+
+    def fetch(command: str, items: list[str], missing: str) -> list[Response | None]:
+        if not items:
+            return []
+        try:
+            rows = run_batch(conn, command, items).results
+        except CheetahBatchError as exc:
+            raise CheetahError(str(exc)) from exc
+        if len(rows) != len(items) or None in rows:
+            raise CheetahError(f"incomplete BATCH {command} response")
+        for index, row in enumerate(rows):
+            if row is not None and not row.ok:
+                if not (row.error or "").startswith(missing):
+                    _raise(command, row)
+                rows[index] = None
+        return rows
+
+    values: list[Any] = []
+    for start in range(0, len(keys), chunk_size):
+        page = keys[start:start + chunk_size]
+        names = fetch("PAIR_GET", [encode_argument(k) for k in page], "not_found")
+        numbers = [r.int_field("key") if r else None for r in names]
+        reads = iter(fetch("READ", [str(n) for n in numbers if n is not None], "key_not_found"))
+        for key, number in zip(page, numbers):
+            row = next(reads) if number is not None else None
+            values.append(_json_value(key, row.fields.get("value", "") if row else None))
+    return values
 
 
 def put_bytes(conn: Any, key: str | bytes, payload: bytes, *, upsert: bool = False) -> int:

@@ -16,6 +16,12 @@ class ValueAndNameTests(unittest.TestCase):
     def setUp(self) -> None:
         self.conn = FakeConnection()
 
+    def test_empty_batch_read_and_invalid_page(self) -> None:
+        self.assertEqual(kv.get_json_batch(self.conn, []), [])
+        with self.assertRaises(ValueError):
+            kv.get_json_batch(self.conn, ["a"], chunk_size=0)
+        self.assertEqual(self.conn.commands, [])
+
     def test_put_value_inserts_then_binds(self) -> None:
         abs_key = kv.put_value(self.conn, "a:1", "hello")
         self.assertEqual(kv.get_value(self.conn, "a:1"), "hello")

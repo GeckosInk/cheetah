@@ -56,6 +56,15 @@ class LiveServerTests(unittest.TestCase):
             kv.get_json(self.conn, "u:1"), {"name": "Ada", "note": "one, two — três"}
         )
 
+    def test_batch_json_reads_keep_positions(self) -> None:
+        kv.put_json(self.conn, "space ü", {"n": "one, two"})
+        kv.put_json(self.conn, "last", False)
+        deleted = kv.put_json(self.conn, "gone", 3)
+        kv.delete_value(self.conn, deleted)
+        keys = ["missing", "space ü", b"last", "gone", "space ü"]
+        self.assertEqual(kv.get_json_batch(self.conn, keys, chunk_size=3),
+                         [kv.get_json(self.conn, key) for key in keys])
+
     def test_text_of_any_script_means_the_same_in_both_transports(self) -> None:
         for binary in (False, True):
             with self.subTest(binary=binary):
